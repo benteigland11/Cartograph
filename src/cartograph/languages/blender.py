@@ -400,3 +400,18 @@ class BlenderEngine(LanguageEngine):
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         return env
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        return _python.scan_python_widget_usage(
+            files,
+            project_root,
+            installed_widgets=installed_widgets,
+            include_uninstalled=include_uninstalled,
+        )

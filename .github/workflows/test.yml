@@ -7,9 +7,9 @@ on:
       - '**.md'
       - 'LICENSE'
       - '.gitignore'
-  # No paths-ignore on PRs: branch protection requires every test cell, and a
+  # No paths-ignore on PRs: branch protection requires every test check, and a
   # workflow skipped by path never reports them, deadlocking docs-only PRs.
-  # Docs-only PRs still run the jobs but skip install + tests (see "scope").
+  # Docs-only PRs still run the jobs but skip install + tests (see "changes").
   pull_request:
     branches: [master]
   workflow_call:
@@ -20,30 +20,45 @@ on:
         type: boolean
         default: false
 
+# Cancel superseded in-flight PR runs; never cancel master pushes or releases.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
-    runs-on: ${{ matrix.os }}
-
-    # Install every engine when this is a release-gating run: any push to
-    # master (the auto-tag/publish chain reads this same run) or an explicit
-    # full_install caller. PRs stay path-filtered for fast feedback.
-    env:
-      FULL_INSTALL: ${{ inputs.full_install || github.event_name == 'push' }}
-
+  # Run path filtering once instead of on every matrix runner. On pushes to
+  # master or explicit full_install calls, skip checkout + filtering entirely.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      full_install: ${{ steps.flags.outputs.full_install }}
+      code: ${{ steps.flags.outputs.code }}
+      core: ${{ steps.flags.outputs.core }}
+      systemverilog: ${{ steps.changes.outputs.systemverilog }}
+      angular: ${{ steps.changes.outputs.angular }}
+      php: ${{ steps.changes.outputs.php }}
+      terraform: ${{ steps.changes.outputs.terraform }}
+      go: ${{ steps.changes.outputs.go }}
+      spice: ${{ steps.changes.outputs.spice }}
+      rust: ${{ steps.changes.outputs.rust }}
+      gdscript: ${{ steps.changes.outputs.gdscript }}
+      java: ${{ steps.changes.outputs.java }}
+      lean: ${{ steps.changes.outputs.lean }}
+      csharp: ${{ steps.changes.outputs.csharp }}
+      flutter: ${{ steps.changes.outputs.flutter }}
+      blender: ${{ steps.changes.outputs.blender }}
+      kicad: ${{ steps.changes.outputs.kicad }}
     steps:
       - uses: actions/checkout@v6
+        if: ${{ !(inputs.full_install || github.event_name == 'push') }}
 
-      # Detect which engines are affected by this change so we can skip
-      # unneeded tool installs on unrelated commits. Any edit to a cross-
-      # cutting file (base.py, registry.py, validator.py, contamination.py,
-      # pyproject.toml, or the workflow itself) triggers every install.
+      # Detect which engines are affected by this change so PRs skip unneeded
+      # tool installs on unrelated commits. Cross-cutting files and multi-
+      # language test suites trigger every engine shard.
       - uses: dorny/paths-filter@v4
         id: changes
+        if: ${{ !(inputs.full_install || github.event_name == 'push') }}
         with:
           filters: |
             core:
@@ -52,6 +67,11 @@ jobs:
               - 'src/cartograph/validator.py'
               - 'src/cartograph/contamination.py'
               - 'pyproject.toml'
+              - 'pytest.ini'
+              - 'tests/conftest.py'
+              - 'tests/test_blueprint_languages.py'
+              - 'tests/test_contamination.py'
+              - 'tests/test_language_engines.py'
               - '.github/workflows/**'
             systemverilog:
               - 'src/cartograph/languages/systemverilog.py'
@@ -59,6 +79,7 @@ jobs:
               - 'src/cartograph/languages/angular.py'
             php:
               - 'src/cartograph/languages/php.py'
+              - 'tests/test_php_coverage_probe.py'
             terraform:
               - 'src/cartograph/languages/terraform.py'
             go:
@@ -69,6 +90,7 @@ jobs:
             rust:
               - 'src/cartograph/languages/rust.py'
               - 'src/cartograph/languages/scanners/rust_scanner.rs'
+              - 'tests/test_rust_engine.py'
             gdscript:
               - 'src/cartograph/languages/gdscript.py'
               - 'src/cartograph/languages/scanners/gdscript_scanner.gd'
@@ -78,6 +100,8 @@ jobs:
             lean:
               - 'src/cartograph/languages/lean.py'
               - 'src/cartograph/languages/scanners/lean_scanner.lean'
+              - 'src/cartograph/heavy_deps.py'
+              - 'tests/test_lean_mathlib.py'
             csharp:
               - 'src/cartograph/languages/csharp.py'
               - 'src/cartograph/languages/scanners/csharp_scanner.cs'
@@ -87,6 +111,7 @@ jobs:
             blender:
               - 'src/cartograph/languages/blender.py'
               - 'src/cartograph/languages/scanners/blender_runner.py'
+              - 'tests/test_blender_shipped_tools.py'
             kicad:
               - 'src/cartograph/languages/kicad.py'
 
@@ -94,6 +119,7 @@ jobs:
       # which would break the any-match engine filters above.
       - uses: dorny/paths-filter@v4
         id: scope
+        if: ${{ !(inputs.full_install || github.event_name == 'push') }}
         with:
           predicate-quantifier: 'every'
           filters: |
@@ -103,166 +129,352 @@ jobs:
               - '!LICENSE'
               - '!.gitignore'
 
+      - name: Publish change flags
+        id: flags
+        env:
+          IS_FULL: ${{ inputs.full_install || github.event_name == 'push' }}
+          SCOPE_CODE: ${{ steps.scope.outputs.code }}
+          CHANGES_CORE: ${{ steps.changes.outputs.core }}
+        run: |
+          if [ "$IS_FULL" = "true" ]; then
+            echo "full_install=true" >> "$GITHUB_OUTPUT"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "core=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_install=false" >> "$GITHUB_OUTPUT"
+            echo "code=${SCOPE_CODE:-false}" >> "$GITHUB_OUTPUT"
+            echo "core=${CHANGES_CORE:-false}" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Core + Python suite across all 3 OSes and all 3 supported Python versions.
+  # Runs every test outside the 14 external-toolchain language markers so
+  # Python-version coverage stays 3x3 without paying 3x external toolchain cost.
+  core-python:
+    name: Core (${{ matrix.os }}, py${{ matrix.python-version }})
+    needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
       - name: Docs-only change, skipping tests
-        if: env.FULL_INSTALL != 'true' && steps.scope.outputs.code != 'true'
+        if: needs.changes.outputs.full_install != 'true' && needs.changes.outputs.code != 'true'
         run: echo "Only docs changed; required checks report success without running the suite."
 
+      - uses: actions/checkout@v6
+        if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
+
       - uses: actions/setup-python@v6
+        if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
         with:
           python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
-      - name: Install iverilog (Linux)
-        if: matrix.os == 'ubuntu-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.systemverilog == 'true')
-        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Install dependencies
+        if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
+        run: pip install -e . && pip install pytest pytest-cov pytest-xdist
 
-      - name: Install iverilog (macOS)
-        if: matrix.os == 'macos-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.systemverilog == 'true')
-        run: brew install icarus-verilog
+      # cg/ must remain a PEP 420 namespace package - a stray cg/__init__.py
+      # here would ship in the wheel and shadow every other package that
+      # contributes widgets under cg/ on users' machines (including cartograph-mcp).
+      - name: Guard cg/ namespace
+        if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          if [ -f cg/__init__.py ]; then
+            echo "::error file=cg/__init__.py::cg/__init__.py must not exist - cg/ is a namespace package. Remove it."
+            exit 1
+          fi
 
-      - name: Install iverilog (Windows)
-        if: matrix.os == 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.systemverilog == 'true')
-        run: choco install iverilog -y || (sleep 15 && choco install iverilog -y)
+      - name: Run core and Python tests
+        if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
+        run: pytest -n auto --dist loadscope --tb=short -q -m "not (blender or kicad or rust or go or java or csharp or lean or angular or flutter or php or systemverilog or spice or terraform or gdscript)"
+
+  # External-toolchain language engines sharded into 4 parallel groups across
+  # all 3 OSes on Python 3.12 (external toolchains are invoked via subprocess
+  # and do not vary across Python 3.11/3.12/3.13). Together with core-python,
+  # the union covers 100% of collected tests.
+  engines:
+    name: Engines (${{ matrix.shard }}, ${{ matrix.os }})
+    needs: [changes]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        shard: [cad, compiled, web-mobile, hdl-iac-sim]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Determine active engines for shard
+        id: active
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          FULL_INSTALL: ${{ needs.changes.outputs.full_install }}
+          CORE: ${{ needs.changes.outputs.core }}
+          CHG_blender: ${{ needs.changes.outputs.blender }}
+          CHG_kicad: ${{ needs.changes.outputs.kicad }}
+          CHG_rust: ${{ needs.changes.outputs.rust }}
+          CHG_go: ${{ needs.changes.outputs.go }}
+          CHG_java: ${{ needs.changes.outputs.java }}
+          CHG_csharp: ${{ needs.changes.outputs.csharp }}
+          CHG_lean: ${{ needs.changes.outputs.lean }}
+          CHG_angular: ${{ needs.changes.outputs.angular }}
+          CHG_flutter: ${{ needs.changes.outputs.flutter }}
+          CHG_php: ${{ needs.changes.outputs.php }}
+          CHG_systemverilog: ${{ needs.changes.outputs.systemverilog }}
+          CHG_spice: ${{ needs.changes.outputs.spice }}
+          CHG_terraform: ${{ needs.changes.outputs.terraform }}
+          CHG_gdscript: ${{ needs.changes.outputs.gdscript }}
+        run: |
+          case "$SHARD" in
+            cad)         engines="blender kicad" ;;
+            compiled)    engines="rust go java csharp lean" ;;
+            web-mobile)  engines="angular flutter php" ;;
+            hdl-iac-sim) engines="systemverilog spice terraform gdscript" ;;
+            *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
+          esac
+
+          active_list=""
+          for e in $engines; do
+            var="CHG_${e}"
+            if [ "$FULL_INSTALL" = "true" ] || [ "$CORE" = "true" ] || [ "${!var}" = "true" ]; then
+              echo "${e}=true" >> "$GITHUB_OUTPUT"
+              if [ -n "$active_list" ]; then
+                active_list="${active_list} or ${e}"
+              else
+                active_list="${e}"
+              fi
+            else
+              echo "${e}=false" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+          if [ -n "$active_list" ]; then
+            echo "any_active=true" >> "$GITHUB_OUTPUT"
+            echo "marker_expr=${active_list}" >> "$GITHUB_OUTPUT"
+          else
+            echo "any_active=false" >> "$GITHUB_OUTPUT"
+            echo "marker_expr=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: No engines affected in this shard, skipping
+        if: steps.active.outputs.any_active != 'true'
+        run: echo "No engines in shard '${{ matrix.shard }}' were affected by this change."
+
+      - uses: actions/checkout@v6
+        if: steps.active.outputs.any_active == 'true'
+
+      - uses: actions/setup-python@v6
+        if: steps.active.outputs.any_active == 'true'
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
+
+      # --- Batched OS package installs (single apt/brew/choco invocation per OS) ---
+      - name: Install Linux apt packages (batched)
+        if: matrix.os == 'ubuntu-latest' && (steps.active.outputs.systemverilog == 'true' || steps.active.outputs.spice == 'true' || steps.active.outputs.blender == 'true' || steps.active.outputs.kicad == 'true')
+        shell: bash
+        env:
+          NEED_SV: ${{ steps.active.outputs.systemverilog }}
+          NEED_SPICE: ${{ steps.active.outputs.spice }}
+          NEED_BLENDER: ${{ steps.active.outputs.blender }}
+          NEED_KICAD: ${{ steps.active.outputs.kicad }}
+        run: |
+          pkgs=()
+          if [ "$NEED_SV" = "true" ]; then pkgs+=(iverilog); fi
+          if [ "$NEED_SPICE" = "true" ]; then pkgs+=(ngspice); fi
+          if [ "$NEED_BLENDER" = "true" ]; then
+            pkgs+=(libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6)
+          fi
+          if [ "$NEED_KICAD" = "true" ]; then
+            sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases
+          fi
+          sudo apt-get update -q
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get install -y -q "${pkgs[@]}"
+          fi
+          if [ "$NEED_KICAD" = "true" ]; then
+            sudo apt-get install -y -q --no-install-recommends kicad || (sleep 15 && sudo apt-get install -y -q --no-install-recommends kicad)
+            kicad-cli version
+            /usr/bin/python3 -c "import pcbnew; print('pcbnew', pcbnew.Version())"
+          fi
+
+      - name: Install macOS Homebrew packages (batched)
+        if: matrix.os == 'macos-latest' && (steps.active.outputs.systemverilog == 'true' || steps.active.outputs.spice == 'true')
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          NEED_SV: ${{ steps.active.outputs.systemverilog }}
+          NEED_SPICE: ${{ steps.active.outputs.spice }}
+        run: |
+          pkgs=()
+          if [ "$NEED_SV" = "true" ]; then pkgs+=(icarus-verilog); fi
+          if [ "$NEED_SPICE" = "true" ]; then pkgs+=(ngspice); fi
+          brew install "${pkgs[@]}"
+
+      - name: Install Windows Chocolatey packages (batched)
+        if: matrix.os == 'windows-latest' && (steps.active.outputs.systemverilog == 'true' || steps.active.outputs.spice == 'true')
+        shell: bash
+        env:
+          NEED_SV: ${{ steps.active.outputs.systemverilog }}
+          NEED_SPICE: ${{ steps.active.outputs.spice }}
+        run: |
+          pkgs=()
+          if [ "$NEED_SV" = "true" ]; then pkgs+=(iverilog); fi
+          if [ "$NEED_SPICE" = "true" ]; then pkgs+=(ngspice); fi
+          choco install "${pkgs[@]}" -y || (sleep 15 && choco install "${pkgs[@]}" -y)
+
+      # --- web-mobile shard ---
+      - name: Cache npm
+        if: steps.active.outputs.angular == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Install Angular CLI
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.angular == 'true'
+        if: steps.active.outputs.angular == 'true'
         run: npm install -g @angular/cli
 
+      - name: Cache Composer
+        if: steps.active.outputs.php == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/composer
+            ~/AppData/Local/Composer
+          key: composer-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install PHP and Composer
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.php == 'true'
+        if: steps.active.outputs.php == 'true'
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.2'
           extensions: pcov
           tools: composer
 
-      - name: Install Terraform
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.terraform == 'true'
-        uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: '1.9.0'
-          terraform_wrapper: false
-
-      # setup-go works identically on all three platforms - no per-OS steps.
-      - name: Install Go
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.go == 'true'
-        uses: actions/setup-go@v6
-        with:
-          go-version: 'stable'
-
-      - name: Install ngspice (Linux)
-        if: matrix.os == 'ubuntu-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.spice == 'true')
-        run: sudo apt-get update && sudo apt-get install -y ngspice
-
-      - name: Install ngspice (macOS)
-        if: matrix.os == 'macos-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.spice == 'true')
-        run: brew install ngspice
-
-      - name: Install ngspice (Windows)
-        if: matrix.os == 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.spice == 'true')
-        run: choco install ngspice -y || (sleep 15 && choco install ngspice -y)
-
-      # Rust ships preinstalled on GH runners; the engine only needs the
-      # coverage subcommand + the llvm-tools-preview component for the gate.
-      # taiki-e/install-action pulls a prebuilt cargo-llvm-cov on all 3 OSes.
-      - name: Install cargo-llvm-cov
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Add llvm-tools-preview component
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.rust == 'true'
-        run: rustup component add llvm-tools-preview
-
-      # GDScript validates via the single headless `godot` binary. setup-godot
-      # installs the standard (non-.NET) build and puts `godot` on PATH on all
-      # three platforms in one step. 4.5.0 matches the scaffold's declared
-      # config/features feature level.
-      - name: Install Godot
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.gdscript == 'true'
-        uses: chickensoft-games/setup-godot@v2
-        with:
-          version: 4.5.0
-          use-dotnet: false
-
-      # setup-java + setup-gradle both work identically on all three
-      # platforms. JaCoCo is a Gradle core plugin and JUnit 5 is fetched
-      # from Maven Central by the scaffolded build, so JDK + Gradle is the
-      # whole toolchain.
-      - name: Install JDK
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.java == 'true'
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Install Gradle
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.java == 'true'
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.14'
-
-      # setup-dotnet works identically on all three platforms. xUnit and
-      # coverlet are fetched from NuGet by the scaffolded test project, so
-      # the SDK is the whole toolchain. SDK 10+ is required: file-based
-      # `dotnet run` executes the native scanner.
-      - name: Install .NET SDK
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.csharp == 'true'
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-
-      # subosito/flutter-action works identically on all three platforms and
-      # caches the SDK. The Flutter SDK bundles its own Dart SDK (used to run
-      # the native scanner), and flutter_test ships with the SDK, so this one
-      # step is the whole toolchain. Pinned to the stress-tested release.
       - name: Install Flutter
-        if: env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.flutter == 'true'
+        if: steps.active.outputs.flutter == 'true'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.1'
           channel: stable
           cache: true
 
-      # Lean's whole toolchain (elan + lean + lake) comes from the single
-      # official elan installer; `stable` resolves the current Lean 4
-      # release. The retry guards flaky release-server downloads.
+      # --- hdl-iac-sim shard ---
+      - name: Install Terraform
+        if: steps.active.outputs.terraform == 'true'
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.9.0'
+          terraform_wrapper: false
+
+      - name: Install Godot
+        if: steps.active.outputs.gdscript == 'true'
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: 4.5.0
+          use-dotnet: false
+
+      # --- compiled shard ---
+      - name: Install Go
+        if: steps.active.outputs.go == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version: 'stable'
+
+      - name: Cache Cargo registry
+        if: steps.active.outputs.rust == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install cargo-llvm-cov
+        if: steps.active.outputs.rust == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Add llvm-tools-preview component
+        if: steps.active.outputs.rust == 'true'
+        run: rustup component add llvm-tools-preview
+
+      - name: Install JDK
+        if: steps.active.outputs.java == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Gradle
+        if: steps.active.outputs.java == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
+      - name: Cache NuGet packages
+        if: steps.active.outputs.csharp == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install .NET SDK
+        if: steps.active.outputs.csharp == 'true'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Cache Lean (elan)
+        if: steps.active.outputs.lean == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: lean-elan-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install Lean (Linux/macOS)
-        if: matrix.os != 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.lean == 'true')
+        if: matrix.os != 'windows-latest' && steps.active.outputs.lean == 'true'
         shell: bash
         run: |
-          curl -sSf https://elan.lean-lang.org/elan-init.sh -o elan-init.sh
-          sh elan-init.sh -y --default-toolchain stable || (sleep 15 && sh elan-init.sh -y --default-toolchain stable)
-          rm elan-init.sh
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSf https://elan.lean-lang.org/elan-init.sh -o elan-init.sh
+            sh elan-init.sh -y --default-toolchain stable || (sleep 15 && sh elan-init.sh -y --default-toolchain stable)
+            rm elan-init.sh
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Install Lean (Windows)
-        if: matrix.os == 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.lean == 'true')
+        if: matrix.os == 'windows-latest' && steps.active.outputs.lean == 'true'
         shell: pwsh
         run: |
-          curl -sSf -o elan-init.ps1 https://elan.lean-lang.org/elan-init.ps1
-          # In-session invocation: -File passes args as strings, which cannot
-          # bind to the installer's [bool] parameters.
-          & ./elan-init.ps1 -NoPrompt $true -NoModifyPath $true -DefaultToolchain stable
-          Remove-Item elan-init.ps1
+          if (-not (Test-Path "$env:USERPROFILE\.elan\bin\lake.exe")) {
+            curl -sSf -o elan-init.ps1 https://elan.lean-lang.org/elan-init.ps1
+            # In-session invocation: -File passes args as strings, which cannot
+            # bind to the installer's [bool] parameters.
+            & ./elan-init.ps1 -NoPrompt $true -NoModifyPath $true -DefaultToolchain stable
+            Remove-Item elan-init.ps1
+          }
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.elan\bin"
 
-      # Blender validates headless (`blender -b`). Official builds come from
-      # the Blender mirrors (download.blender.org sits behind a bot check that
-      # rejects curl), cached per OS. Pinned to the latest LTS; the engine's
-      # floor is 4.2 LTS. Linux needs the X/GL client libs even headless.
+      # --- cad shard ---
       - name: Cache Blender
-        if: (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.blender == 'true')
+        if: steps.active.outputs.blender == 'true'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/blender
           key: blender-5.2.2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install Blender (Linux)
-        if: matrix.os == 'ubuntu-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.blender == 'true')
+        if: matrix.os == 'ubuntu-latest' && steps.active.outputs.blender == 'true'
         shell: bash
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6
           BL="$RUNNER_TEMP/blender"
           if [ ! -x "$BL/blender" ]; then
             f=blender-5.2.2-linux-x64.tar.xz
@@ -274,7 +486,7 @@ jobs:
           echo "$BL" >> "$GITHUB_PATH"
 
       - name: Install Blender (macOS)
-        if: matrix.os == 'macos-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.blender == 'true')
+        if: matrix.os == 'macos-latest' && steps.active.outputs.blender == 'true'
         shell: bash
         run: |
           BL="$RUNNER_TEMP/blender"
@@ -295,7 +507,7 @@ jobs:
           echo "$BL/bin" >> "$GITHUB_PATH"
 
       - name: Install Blender (Windows)
-        if: matrix.os == 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.blender == 'true')
+        if: matrix.os == 'windows-latest' && steps.active.outputs.blender == 'true'
         shell: pwsh
         run: |
           $BL = Join-Path $env:RUNNER_TEMP "blender"
@@ -312,47 +524,53 @@ jobs:
           }
           Add-Content $env:GITHUB_PATH $BL
 
-      # KiCad 10 for the kicad engine: kicad-cli plus the Python that can
-      # import pcbnew. Linux uses the official PPA without the multi-GB
-      # symbol/footprint/3D libraries; macOS runs straight from the mounted
-      # DMG; Windows runs the official installer silently.
-      - name: Install KiCad (Linux)
-        if: matrix.os == 'ubuntu-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.kicad == 'true')
-        shell: bash
-        run: |
-          sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends kicad || (sleep 15 && sudo apt-get install -y -q --no-install-recommends kicad)
-          kicad-cli version
-          /usr/bin/python3 -c "import pcbnew; print('pcbnew', pcbnew.Version())"
+      - name: Cache KiCad (macOS)
+        if: matrix.os == 'macos-latest' && steps.active.outputs.kicad == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kicad-cache
+          key: kicad-10.0.6-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install KiCad (macOS)
-        if: matrix.os == 'macos-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.kicad == 'true')
+        if: matrix.os == 'macos-latest' && steps.active.outputs.kicad == 'true'
         shell: bash
         run: |
+          CACHE_DIR="$RUNNER_TEMP/kicad-cache"
+          mkdir -p "$CACHE_DIR"
           f=kicad-unified-universal-10.0.6.dmg
-          curl -sSfL --retry 2 -o "$RUNNER_TEMP/$f" "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.6/$f"
-          hdiutil attach -nobrowse -quiet -mountpoint "$RUNNER_TEMP/kicad-dmg" "$RUNNER_TEMP/$f"
+          if [ ! -f "$CACHE_DIR/$f" ]; then
+            curl -sSfL --retry 2 -o "$CACHE_DIR/$f" "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.6/$f"
+          fi
+          hdiutil attach -nobrowse -quiet -mountpoint "$RUNNER_TEMP/kicad-dmg" "$CACHE_DIR/$f"
           APP=$(find "$RUNNER_TEMP/kicad-dmg" -maxdepth 2 -name KiCad.app -type d | head -1)
           echo "$APP/Contents/MacOS" >> "$GITHUB_PATH"
           "$APP/Contents/MacOS/kicad-cli" version
 
+      - name: Cache KiCad (Windows)
+        if: matrix.os == 'windows-latest' && steps.active.outputs.kicad == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kicad
+          key: kicad-10.0.6-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install KiCad (Windows)
-        if: matrix.os == 'windows-latest' && (env.FULL_INSTALL == 'true' || steps.changes.outputs.core == 'true' || steps.changes.outputs.kicad == 'true')
+        if: matrix.os == 'windows-latest' && steps.active.outputs.kicad == 'true'
         shell: pwsh
         run: |
-          # Unpack the official installer with 7-Zip instead of running it:
-          # same layout as an install (bin/ holds kicad-cli.exe and KiCad's
-          # python.exe), no installer quirks.
-          $f = "kicad-10.0.6-x86_64.exe"
-          $exe = Join-Path $env:RUNNER_TEMP $f
-          curl.exe -sSfL --retry 2 -o $exe "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.6/$f"
-          if ($LASTEXITCODE -ne 0) { throw "KiCad download failed" }
           $root = Join-Path $env:RUNNER_TEMP "kicad"
-          7z x $exe "-o$root" -y | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "KiCad unpack failed" }
-          Remove-Item $exe
           $bin = Join-Path $root "bin"
+          if (-not (Test-Path (Join-Path $bin "kicad-cli.exe"))) {
+            # Unpack the official installer with 7-Zip instead of running it:
+            # same layout as an install (bin/ holds kicad-cli.exe and KiCad's
+            # python.exe), no installer quirks.
+            $f = "kicad-10.0.6-x86_64.exe"
+            $exe = Join-Path $env:RUNNER_TEMP $f
+            curl.exe -sSfL --retry 2 -o $exe "https://github.com/KiCad/kicad-source-mirror/releases/download/10.0.6/$f"
+            if ($LASTEXITCODE -ne 0) { throw "KiCad download failed" }
+            7z x $exe "-o$root" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "KiCad unpack failed" }
+            Remove-Item $exe
+          }
           if (-not (Test-Path (Join-Path $bin "kicad-cli.exe"))) { throw "kicad-cli.exe not found in $bin" }
           # Append via GITHUB_ENV, not GITHUB_PATH (which prepends): KiCad's
           # bin dir ships its own python.exe, which would shadow the matrix
@@ -360,25 +578,13 @@ jobs:
           Add-Content $env:GITHUB_ENV "PATH=$env:PATH;$bin"
           & (Join-Path $bin "kicad-cli.exe") version
 
-      - name: Install dependencies
-        if: env.FULL_INSTALL == 'true' || steps.scope.outputs.code == 'true'
-        run: pip install -e . && pip install pytest pytest-cov
+      - name: Install Python test dependencies
+        if: steps.active.outputs.any_active == 'true'
+        run: pip install -e . && pip install pytest pytest-cov pytest-xdist
 
-      # cg/ must remain a PEP 420 namespace package — a stray
-      # cg/__init__.py here would ship in the wheel and shadow every
-      # other package that contributes widgets under cg/ on users'
-      # machines (including cartograph-mcp). Catch it at the source.
-      - name: Guard cg/ namespace
-        shell: bash
-        run: |
-          if [ -f cg/__init__.py ]; then
-            echo "::error file=cg/__init__.py::cg/__init__.py must not exist - cg/ is a namespace package. Remove it."
-            exit 1
-          fi
-
-      - name: Run tests
-        if: env.FULL_INSTALL == 'true' || steps.scope.outputs.code == 'true'
-        run: pytest --tb=short -q
+      - name: Run shard engine tests
+        if: steps.active.outputs.any_active == 'true'
+        run: pytest -n auto --dist loadfile --tb=short -q -m "${{ steps.active.outputs.marker_expr }}"
 
   # Repo tests run against the checkout (editable install + repo cwd), which
   # hides wheel-layout bugs: openscad's engine was missing from every wheel
@@ -393,6 +599,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Build and install wheel
         run: |
@@ -414,13 +622,37 @@ jobs:
           print('all engines registered:', sorted(langs))
           "
 
+  # Stable single-check aggregator for branch protection. Always runs and fails
+  # explicitly if any upstream job failed, was cancelled, or was skipped.
+  all-tests:
+    name: All tests
+    needs: [changes, core-python, engines, wheel-verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all test jobs succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CORE_RESULT: ${{ needs.core-python.result }}
+          ENGINES_RESULT: ${{ needs.engines.result }}
+          WHEEL_RESULT: ${{ needs.wheel-verify.result }}
+        run: |
+          echo "changes: $CHANGES_RESULT"
+          echo "core-python: $CORE_RESULT"
+          echo "engines: $ENGINES_RESULT"
+          echo "wheel-verify: $WHEEL_RESULT"
+          if [ "$CHANGES_RESULT" != "success" ] || [ "$CORE_RESULT" != "success" ] || [ "$ENGINES_RESULT" != "success" ] || [ "$WHEEL_RESULT" != "success" ]; then
+            echo "::error::One or more required test jobs did not succeed."
+            exit 1
+          fi
+
   # After tests pass on master, auto-tag if pyproject.toml's version was
   # bumped. The tag push then fires publish.yml (PyPI -> fresh-install ->
   # GitHub release) on its own. Skipped on PRs and on workflow_call from
   # publish.yml (that workflow already triggered from a tag).
   auto-tag:
     name: Auto-tag on version bump
-    needs: [test, wheel-verify]
+    needs: [all-tests]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     permissions:

@@ -30,21 +30,115 @@ def _isolate_usage_ledger(tmp_path, monkeypatch):
 _LANG_MARKS = {
     "python": pytest.mark.python,
     "javascript": pytest.mark.javascript,
+    "typescript": pytest.mark.typescript,
     "nim": pytest.mark.nim,
     "openscad": pytest.mark.openscad,
     "systemverilog": pytest.mark.systemverilog,
+    "angular": pytest.mark.angular,
+    "php": pytest.mark.php,
+    "terraform": pytest.mark.terraform,
+    "go": pytest.mark.go,
+    "rust": pytest.mark.rust,
+    "gdscript": pytest.mark.gdscript,
+    "java": pytest.mark.java,
+    "lean": pytest.mark.lean,
+    "csharp": pytest.mark.csharp,
+    "flutter": pytest.mark.flutter,
+    "blender": pytest.mark.blender,
+    "kicad": pytest.mark.kicad,
+    "spice": pytest.mark.spice,
 }
+
+# Dedicated single-language test files.
+_FILE_LANG_MAP = {
+    "test_rust_engine.py": "rust",
+    "test_lean_mathlib.py": "lean",
+    "test_php_coverage_probe.py": "php",
+    "test_blender_shipped_tools.py": "blender",
+}
+
+# Class name prefixes in multi-language test files (e.g. test_contamination.py).
+_CLASS_LANG_PREFIXES = (
+    ("TestPython", "python"),
+    ("TestJS", "javascript"),
+    ("TestNim", "nim"),
+    ("TestOpenSCAD", "openscad"),
+    ("TestSystemVerilog", "systemverilog"),
+    ("TestAngular", "angular"),
+    ("TestPhp", "php"),
+    ("TestTerraform", "terraform"),
+    ("TestGo", "go"),
+    ("TestRust", "rust"),
+    ("TestGDScript", "gdscript"),
+    ("TestJava", "java"),
+    ("TestLean", "lean"),
+    ("TestCSharp", "csharp"),
+    ("TestFlutter", "flutter"),
+    ("TestBlender", "blender"),
+    ("TestKicad", "kicad"),
+    ("TestSpice", "spice"),
+)
+
+# Function name prefixes in multi-language test files (e.g. test_blueprint_languages.py,
+# test_language_engines.py).
+_FUNC_LANG_PREFIXES = (
+    ("test_python_", "python"),
+    ("test_javascript_", "javascript"),
+    ("test_js_", "javascript"),
+    ("test_typescript_", "typescript"),
+    ("test_nim_", "nim"),
+    ("test_openscad_", "openscad"),
+    ("test_systemverilog_", "systemverilog"),
+    ("test_sv_", "systemverilog"),
+    ("test_angular_", "angular"),
+    ("test_php_", "php"),
+    ("test_terraform_", "terraform"),
+    ("test_go_", "go"),
+    ("test_rust_", "rust"),
+    ("test_gdscript_", "gdscript"),
+    ("test_java_", "java"),
+    ("test_lean_", "lean"),
+    ("test_csharp_", "csharp"),
+    ("test_flutter_", "flutter"),
+    ("test_blender_", "blender"),
+    ("test_kicad_", "kicad"),
+    ("test_spice_", "spice"),
+)
 
 
 def pytest_collection_modifyitems(items):
-    """Add language markers to parametrized tests based on their param values."""
+    """Add language markers to parametrized and language-specific tests."""
     for item in items:
-        # Check parametrize callspec for a 'lang' or 'language' param
+        langs = set()
+
+        # 1. Parametrize callspec 'lang' or 'language' param
         if hasattr(item, "callspec"):
             for param_name in ("lang", "language"):
                 val = item.callspec.params.get(param_name)
                 if val and val in _LANG_MARKS:
-                    item.add_marker(_LANG_MARKS[val])
+                    langs.add(val)
+
+        # 2. Dedicated single-language test files
+        fname = os.path.basename(str(item.fspath))
+        if fname in _FILE_LANG_MAP:
+            langs.add(_FILE_LANG_MAP[fname])
+
+        # 3. Language-specific classes/functions in multi-language engine test files
+        if fname in ("test_contamination.py", "test_blueprint_languages.py", "test_language_engines.py"):
+            if item.cls is not None:
+                cls_name = item.cls.__name__
+                for prefix, lang in _CLASS_LANG_PREFIXES:
+                    if cls_name.startswith(prefix):
+                        langs.add(lang)
+                        break
+            func_name = item.originalname or item.name
+            for prefix, lang in _FUNC_LANG_PREFIXES:
+                if func_name.startswith(prefix):
+                    langs.add(lang)
+                    break
+
+        for lang in langs:
+            item.add_marker(_LANG_MARKS[lang])
 
 
 # ---------------------------------------------------------------------------

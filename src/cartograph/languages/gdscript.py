@@ -26,9 +26,11 @@ The headline validation is Godot-4-only syntax: deprecated Godot 3 patterns
 constantly emit Godot 3 code into Godot 4 projects.
 """
 
+import bisect
 import glob as _glob
 import json as _json
 import os
+import re
 import tempfile
 
 from .base import LanguageEngine
@@ -393,3 +395,133 @@ class GDScriptEngine(LanguageEngine):
             os.makedirs(data, exist_ok=True)
             env["XDG_DATA_HOME"] = data
         return env
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+
+            stripped, str_starts, str_ends = _strip_gd_comments_with_strings(code)
+            orig_lines = code.splitlines()
+
+            for m in _GD_LOAD_RE.finditer(stripped):
+                if _gd_pos_in_spans(m.start(), str_starts, str_ends):
+                    continue
+                path_str = m.group(1).strip().replace("\\", "/")
+                cg_m = _GD_CG_PATH_RE.search(path_str)
+                if not cg_m:
+                    continue
+                resolved = self._resolve_cg_dir(
+                    cg_m.group(1), installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                wid, raw_dir = resolved
+                line_no = stripped[: m.start()].count("\n") + 1
+                scope = _infer_gd_indent_scope(orig_lines, line_no - 1)
+                refs.append(
+                    self._make_usage_ref(
+                        fpath, project_root, line_no, scope, wid, raw_dir, []
+                    )
+                )
+        return refs
+
+
+_GD_LOAD_RE = re.compile(r"""\b(?:preload|load)\s*\(\s*["']([^"']+)["']\s*\)""")
+_GD_CG_PATH_RE = re.compile(r"(?:^|res://|[\\/])cg[\\/]([^/\\'\")\s]+)")
+_GD_DECL_RE = re.compile(r"^\s*(?:static\s+)?(?:func|class)\s+([A-Za-z_]\w*)")
+
+
+def _gd_pos_in_spans(pos: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _strip_gd_comments_with_strings(code: str) -> tuple[str, list[int], list[int]]:
+    """Strip # comments preserving newlines; track string literal spans."""
+    out: list[str] = []
+    str_starts: list[int] = []
+    str_ends: list[int] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in ('"', "'"):
+            if code[i : i + 3] == ch * 3:
+                delim = ch * 3
+                start = i
+                out.append(delim)
+                i += 3
+                while i < n:
+                    if code[i : i + 3] == delim:
+                        out.append(delim)
+                        i += 3
+                        break
+                    out.append(code[i])
+                    i += 1
+                str_starts.append(start)
+                str_ends.append(i)
+                continue
+            quote = ch
+            start = i
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            str_starts.append(start)
+            str_ends.append(i)
+            continue
+        if ch == "#":
+            while i < n and code[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), str_starts, str_ends
+
+
+def _infer_gd_indent_scope(lines: list[str], target_line_idx: int) -> str:
+    """Indent-based func/class scope tracker for GDScript."""
+    if not lines or target_line_idx < 0:
+        return "module"
+    limit = min(target_line_idx, len(lines) - 1)
+    stack: list[tuple[str, int]] = []  # (name, indent_cols)
+
+    for idx in range(limit + 1):
+        raw = lines[idx]
+        stripped = raw.lstrip(" \t")
+        if not stripped or stripped.startswith("#"):
+            if idx == limit:
+                break
+            continue
+        indent = len(raw[: len(raw) - len(stripped)].expandtabs(4))
+        while stack and stack[-1][1] >= indent:
+            stack.pop()
+        if idx == limit:
+            break
+        m = _GD_DECL_RE.match(raw)
+        if m:
+            stack.append((m.group(1), indent))
+
+    return ".".join(name for name, _ in stack) if stack else "module"

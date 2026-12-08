@@ -1,5 +1,6 @@
 """OpenSCAD language engine - parametric 3D modeling widgets."""
 
+import bisect
 import glob as _glob
 import logging
 import os
@@ -797,3 +798,104 @@ class OpenSCADEngine(LanguageEngine):
     def cleanup(self, path: str) -> None:
         # OpenSCAD leaves no artifacts to clean up
         pass
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+
+            stripped, str_starts, str_ends = _strip_scad_comments_with_strings(code)
+            orig_lines = code.splitlines()
+
+            for m in _SCAD_USE_INCLUDE_RE.finditer(stripped):
+                if _scad_pos_in_spans(m.start(), str_starts, str_ends):
+                    continue
+                target = m.group(1).strip().replace("\\", "/")
+                cg_m = _SCAD_CG_PATH_RE.search(target)
+                if not cg_m:
+                    continue
+                resolved = self._resolve_cg_dir(
+                    cg_m.group(1), installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                wid, raw_dir = resolved
+                line_no = stripped[: m.start()].count("\n") + 1
+                scope = self._infer_brace_scope(orig_lines, line_no - 1)
+                refs.append(
+                    self._make_usage_ref(
+                        fpath, project_root, line_no, scope, wid, raw_dir, []
+                    )
+                )
+        return refs
+
+
+_SCAD_USE_INCLUDE_RE = re.compile(r"\b(?:use|include)\s*<\s*([^>\n]+?)\s*>")
+_SCAD_CG_PATH_RE = re.compile(r"(?:^|[\\/])cg[\\/]([^/\\>\s]+)")
+
+
+def _scad_pos_in_spans(pos: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _strip_scad_comments_with_strings(code: str) -> tuple[str, list[int], list[int]]:
+    """Strip // and /* */ comments preserving newlines; track string spans."""
+    out: list[str] = []
+    str_starts: list[int] = []
+    str_ends: list[int] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if ch == '"':
+            start = i
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                i += 1
+            str_starts.append(start)
+            str_ends.append(i)
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and code[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n:
+                if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    break
+                out.append("\n" if code[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), str_starts, str_ends

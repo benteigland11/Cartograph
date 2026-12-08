@@ -932,3 +932,317 @@ class PythonEngine(LanguageEngine):
                 if d in artifact_dirs and d not in preserve:
                     shutil.rmtree(os.path.join(root, d), ignore_errors=True)
             dirs[:] = [d for d in dirs if d not in artifact_dirs and d not in preserve]
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        return scan_python_widget_usage(
+            files,
+            project_root,
+            installed_widgets=installed_widgets,
+            include_uninstalled=include_uninstalled,
+        )
+
+
+_PY_FALLBACK_FROM_CG_SUB_RE = re.compile(
+    r"^\s*from\s+cg\.([A-Za-z0-9_]+)(?:\.[A-Za-z0-9_.]+)?\s+import\s+(.+)"
+)
+_PY_FALLBACK_FROM_CG_RE = re.compile(r"^\s*from\s+cg\s+import\s+(.+)")
+_PY_FALLBACK_IMPORT_CG_SUB_RE = re.compile(r"^\s*import\s+cg\.([A-Za-z0-9_]+)")
+_PY_FALLBACK_BARE_CG_RE = re.compile(r"^\s*import\s+cg(?:\s|$|,|#)")
+_PY_FALLBACK_IMPORTLIB_RE = re.compile(
+    r"""\bimport_module\s*\(\s*["'](cg(?:\.[A-Za-z0-9_.]+)?)["']"""
+)
+
+
+def _extract_import_module_arg(node: ast.Call) -> str | None:
+    """Return the string module name passed to importlib.import_module(...)."""
+    is_import_module = (
+        (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+        or (isinstance(node.func, ast.Name) and node.func.id == "import_module")
+    )
+    if not is_import_module:
+        return None
+    arg_node = None
+    if node.args:
+        arg_node = node.args[0]
+    else:
+        for kw in node.keywords:
+            if kw.arg == "name":
+                arg_node = kw.value
+                break
+    if isinstance(arg_node, ast.Constant) and isinstance(arg_node.value, str):
+        return arg_node.value
+    return None
+
+
+def _scan_python_regex_fallback(
+    code: str,
+    fpath: str,
+    project_root: str,
+    installed_widgets: dict[str, dict] | None,
+    include_uninstalled: bool,
+) -> list[dict]:
+    """Line-regex fallback used only when ast.parse() raises SyntaxError."""
+    refs: list[dict] = []
+    for line_no, raw_line in enumerate(code.splitlines(), 1):
+        stripped = raw_line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+
+        m = _PY_FALLBACK_FROM_CG_SUB_RE.match(code_part)
+        if m:
+            raw_dir = m.group(1)
+            resolved = LanguageEngine._resolve_cg_dir(
+                raw_dir, installed_widgets, include_uninstalled
+            )
+            if resolved:
+                wid, rdir = resolved
+                raw_syms = m.group(2).strip().strip("()")
+                syms = [
+                    part.strip().split(" as ")[0].strip()
+                    for part in raw_syms.split(",")
+                    if part.strip()
+                ]
+                refs.append(
+                    LanguageEngine._make_usage_ref(
+                        fpath, project_root, line_no, "module", wid, rdir, syms
+                    )
+                )
+            continue
+
+        m = _PY_FALLBACK_FROM_CG_RE.match(code_part)
+        if m:
+            raw_items = m.group(1).strip().strip("()")
+            for part in raw_items.split(","):
+                name = part.strip().split(" as ")[0].strip()
+                if not name:
+                    continue
+                if name == "*":
+                    if include_uninstalled:
+                        refs.append(
+                            LanguageEngine._make_usage_ref(
+                                fpath, project_root, line_no, "module", None, None, ["*"]
+                            )
+                        )
+                    continue
+                resolved = LanguageEngine._resolve_cg_dir(
+                    name, installed_widgets, include_uninstalled
+                )
+                if resolved:
+                    wid, rdir = resolved
+                    refs.append(
+                        LanguageEngine._make_usage_ref(
+                            fpath, project_root, line_no, "module", wid, rdir, []
+                        )
+                    )
+            continue
+
+        m = _PY_FALLBACK_IMPORT_CG_SUB_RE.match(code_part)
+        if m:
+            raw_dir = m.group(1)
+            resolved = LanguageEngine._resolve_cg_dir(
+                raw_dir, installed_widgets, include_uninstalled
+            )
+            if resolved:
+                wid, rdir = resolved
+                refs.append(
+                    LanguageEngine._make_usage_ref(
+                        fpath, project_root, line_no, "module", wid, rdir, []
+                    )
+                )
+            continue
+
+        if _PY_FALLBACK_BARE_CG_RE.match(code_part):
+            if include_uninstalled:
+                refs.append(
+                    LanguageEngine._make_usage_ref(
+                        fpath, project_root, line_no, "module", None, None, []
+                    )
+                )
+            continue
+
+        for m in _PY_FALLBACK_IMPORTLIB_RE.finditer(code_part):
+            target = m.group(1)
+            if target == "cg":
+                if include_uninstalled:
+                    refs.append(
+                        LanguageEngine._make_usage_ref(
+                            fpath, project_root, line_no, "module", None, None, []
+                        )
+                    )
+            elif target.startswith("cg."):
+                raw_dir = target.split(".")[1]
+                resolved = LanguageEngine._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if resolved:
+                    wid, rdir = resolved
+                    refs.append(
+                        LanguageEngine._make_usage_ref(
+                            fpath, project_root, line_no, "module", wid, rdir, []
+                        )
+                    )
+    return refs
+
+
+def scan_python_widget_usage(
+    files: list[str],
+    project_root: str,
+    installed_widgets: dict[str, dict] | None = None,
+    *,
+    include_uninstalled: bool = False,
+) -> list[dict]:
+    """AST-based widget usage scanner shared by Python, Blender, and KiCad."""
+    refs: list[dict] = []
+
+    for fpath in files:
+        try:
+            with open(fpath, encoding="utf-8", errors="replace") as f:
+                code = f.read()
+        except OSError:
+            continue
+
+        try:
+            tree = ast.parse(code, filename=fpath)
+        except SyntaxError:
+            refs.extend(
+                _scan_python_regex_fallback(
+                    code, fpath, project_root, installed_widgets, include_uninstalled
+                )
+            )
+            continue
+
+        class _UsageVisitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.scope_stack: list[str] = []
+
+            def _current_scope(self) -> str:
+                return ".".join(self.scope_stack) if self.scope_stack else "module"
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                for dec in node.decorator_list:
+                    self.visit(dec)
+                for base in node.bases:
+                    self.visit(base)
+                self.scope_stack.append(node.name)
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.scope_stack.pop()
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                for dec in node.decorator_list:
+                    self.visit(dec)
+                self.scope_stack.append(node.name)
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.scope_stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                for dec in node.decorator_list:
+                    self.visit(dec)
+                self.scope_stack.append(node.name)
+                for stmt in node.body:
+                    self.visit(stmt)
+                self.scope_stack.pop()
+
+            def visit_Import(self, node: ast.Import) -> None:
+                scope = self._current_scope()
+                for alias in node.names:
+                    name = alias.name or ""
+                    if name == "cg":
+                        if include_uninstalled:
+                            refs.append(
+                                LanguageEngine._make_usage_ref(
+                                    fpath, project_root, node.lineno, scope, None, None, []
+                                )
+                            )
+                    elif name.startswith("cg."):
+                        parts = name.split(".")
+                        if len(parts) >= 2 and parts[1]:
+                            resolved = LanguageEngine._resolve_cg_dir(
+                                parts[1], installed_widgets, include_uninstalled
+                            )
+                            if resolved:
+                                wid, rdir = resolved
+                                refs.append(
+                                    LanguageEngine._make_usage_ref(
+                                        fpath, project_root, node.lineno, scope, wid, rdir, []
+                                    )
+                                )
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                if node.level:
+                    return
+                mod = node.module or ""
+                scope = self._current_scope()
+                if mod == "cg":
+                    for alias in node.names:
+                        if alias.name == "*":
+                            if include_uninstalled:
+                                refs.append(
+                                    LanguageEngine._make_usage_ref(
+                                        fpath, project_root, node.lineno, scope, None, None, ["*"]
+                                    )
+                                )
+                            continue
+                        resolved = LanguageEngine._resolve_cg_dir(
+                            alias.name, installed_widgets, include_uninstalled
+                        )
+                        if resolved:
+                            wid, rdir = resolved
+                            refs.append(
+                                LanguageEngine._make_usage_ref(
+                                    fpath, project_root, node.lineno, scope, wid, rdir, []
+                                )
+                            )
+                elif mod.startswith("cg."):
+                    parts = mod.split(".")
+                    if len(parts) >= 2 and parts[1]:
+                        resolved = LanguageEngine._resolve_cg_dir(
+                            parts[1], installed_widgets, include_uninstalled
+                        )
+                        if resolved:
+                            wid, rdir = resolved
+                            syms = [a.name for a in node.names if a.name]
+                            refs.append(
+                                LanguageEngine._make_usage_ref(
+                                    fpath, project_root, node.lineno, scope, wid, rdir, syms
+                                )
+                            )
+
+            def visit_Call(self, node: ast.Call) -> None:
+                target = _extract_import_module_arg(node)
+                if target:
+                    scope = self._current_scope()
+                    if target == "cg":
+                        if include_uninstalled:
+                            refs.append(
+                                LanguageEngine._make_usage_ref(
+                                    fpath, project_root, node.lineno, scope, None, None, []
+                                )
+                            )
+                    elif target.startswith("cg."):
+                        parts = target.split(".")
+                        if len(parts) >= 2 and parts[1]:
+                            resolved = LanguageEngine._resolve_cg_dir(
+                                parts[1], installed_widgets, include_uninstalled
+                            )
+                            if resolved:
+                                wid, rdir = resolved
+                                refs.append(
+                                    LanguageEngine._make_usage_ref(
+                                        fpath, project_root, node.lineno, scope, wid, rdir, []
+                                    )
+                                )
+                self.generic_visit(node)
+
+        _UsageVisitor().visit(tree)
+
+    return refs

@@ -170,7 +170,90 @@ def test_all_blueprint_status_returns_each_blueprint_and_orphans(carto, project)
 
 def test_all_blueprint_status_empty_project(carto, project):
     res = all_blueprint_status(carto, str(project))
-    assert res == {"blueprints": [], "orphans": []}
+    assert res == {
+        "blueprints": [],
+        "orphans": [],
+        "orphan_leaves_used_by_glue": [],
+        "orphan_leaves_unused": [],
+        "unused_widgets": [],
+    }
+
+
+# --- glue usage classification --------------------------------------------
+
+
+def test_glue_usage_classifies_used_and_unused_orphans(carto, project):
+    _write_widget_install(str(project), "backend-bpdep-python", "1.0.0")
+    _write_widget_install(str(project), "backend-glued-python", "1.0.0")
+    _write_widget_install(str(project), "backend-unused-python", "1.0.0")
+    _write_blueprint_install(str(project), "bp-foo-python", deps=[
+        {"id": "backend-bpdep-python", "version": "1.0.0"},
+    ])
+    svc = project / "app" / "service.py"
+    svc.parent.mkdir(parents=True, exist_ok=True)
+    svc.write_text(
+        "from cg.backend_glued_python.src.mod import run\n",
+        encoding="utf-8",
+    )
+
+    res = all_blueprint_status(carto, str(project))
+    assert res["orphans"] == ["backend-glued-python", "backend-unused-python"]
+    assert res["orphan_leaves_used_by_glue"] == [
+        {
+            "widget_id": "backend-glued-python",
+            "files": ["app/service.py"],
+            "ref_count": 1,
+        }
+    ]
+    assert res["orphan_leaves_unused"] == ["backend-unused-python"]
+    assert res["unused_widgets"] == ["backend-unused-python"]
+
+
+def test_unused_widgets_reported_even_without_blueprints(carto, project):
+    _write_widget_install(str(project), "backend-glued-python", "1.0.0")
+    _write_widget_install(str(project), "backend-idle-python", "1.0.0")
+    svc = project / "service.py"
+    svc.write_text(
+        "from cg.backend_glued_python.src.mod import run\n",
+        encoding="utf-8",
+    )
+
+    res = all_blueprint_status(carto, str(project))
+    assert res["orphans"] == []
+    assert res["orphan_leaves_used_by_glue"] == []
+    assert res["orphan_leaves_unused"] == []
+    assert res["unused_widgets"] == ["backend-idle-python"]
+
+
+def test_cli_status_includes_glue_usage_fields(carto, project, capsys, monkeypatch):
+    from cartograph import cli as cli_mod
+
+    _write_widget_install(str(project), "backend-bpdep-python", "1.0.0")
+    _write_widget_install(str(project), "backend-glued-python", "1.0.0")
+    _write_widget_install(str(project), "backend-unused-python", "1.0.0")
+    _write_blueprint_install(str(project), "bp-foo-python", deps=[
+        {"id": "backend-bpdep-python", "version": "1.0.0"},
+    ])
+    (project / "service.py").write_text(
+        "from cg.backend_glued_python.src.mod import run\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli_mod, "_carto", lambda: carto)
+    monkeypatch.setattr("sys.argv", ["cartograph", "status"])
+    cli_mod.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["orphan_leaves"] == ["backend-glued-python", "backend-unused-python"]
+    assert payload["orphan_leaves_used_by_glue"] == [
+        {
+            "widget_id": "backend-glued-python",
+            "files": ["service.py"],
+            "ref_count": 1,
+        }
+    ]
+    assert payload["orphan_leaves_unused"] == ["backend-unused-python"]
+    assert payload["unused_widgets"] == ["backend-unused-python"]
 
 
 # --- engine dispatch ------------------------------------------------------

@@ -462,6 +462,193 @@ class JavaEngine(LanguageEngine):
             return self._fail(res.stderr or res.stdout)
         return self._ok()
 
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_java_comments(text: str) -> str:
+        """Strip // and /* */ comments from Java source, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                # Text block """...""" or regular string "..."
+                if text[i:i + 3] == '"""':
+                    out.append('"""')
+                    i += 3
+                    while i < n:
+                        if text[i:i + 3] == '"""':
+                            out.append('"""')
+                            i += 3
+                            break
+                        out.append(text[i])
+                        i += 1
+                    continue
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                out.append('  ')
+                i += 2
+                while i < n:
+                    if text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                        out.append('  ')
+                        i += 2
+                        break
+                    out.append('\n' if text[i] == '\n' else ' ')
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @classmethod
+    def _extract_widget_packages(cls, widget_dir: str) -> set[str]:
+        """Extract Java `package` declarations from a widget's src/**/*.java."""
+        packages: set[str] = set()
+        if not widget_dir or not os.path.isdir(widget_dir):
+            return packages
+        pkg_re = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
+        for jf in _glob.glob(os.path.join(widget_dir, "src", "**", "*.java"), recursive=True):
+            try:
+                with open(jf, encoding="utf-8", errors="replace") as f:
+                    cleaned = cls._strip_java_comments(f.read())
+                m = pkg_re.search(cleaned)
+                if m:
+                    packages.add(m.group(1))
+            except OSError:
+                continue
+        return packages
+
+    def _collect_java_package_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Java package names to (widget_id, raw_dir)."""
+        pkg_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = re.compile(r"(?:^|[\s'\"(=,:/<>])cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets' src/**/*.java
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "java":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            found = self._extract_widget_packages(dir_path)
+            for pkg in found:
+                pkg_map[pkg] = (wid, dir_name)
+
+        # 2. From project Gradle / Maven manifests referencing cg/<dir>
+        manifest_names = (
+            "settings.gradle",
+            "settings.gradle.kts",
+            "build.gradle",
+            "build.gradle.kts",
+            "pom.xml",
+        )
+        for name in manifest_names:
+            mpath = os.path.join(project_root, name)
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath, encoding="utf-8", errors="replace") as f:
+                    content = f.read().replace("\\", "/")
+            except OSError:
+                continue
+            for m in cg_path_re.finditer(content):
+                raw_dir = m.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                widget_dir = os.path.join(project_root, "cg", raw_dir)
+                found = self._extract_widget_packages(widget_dir)
+                if not found:
+                    found = {_java_package_name(raw_dir)}
+                for pkg in found:
+                    pkg_map[pkg] = resolved
+
+        return pkg_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .java files for `import` statements referencing widget packages."""
+        pkg_map = self._collect_java_package_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not pkg_map:
+            return []
+
+        sorted_pkgs = sorted(pkg_map.keys(), key=len, reverse=True)
+        imp_re = re.compile(
+            r"^\s*import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.*]*)\s*;"
+        )
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_java_comments(raw)
+            lines = cleaned.splitlines()
+
+            for idx, line in enumerate(lines):
+                m = imp_re.match(line)
+                if not m:
+                    continue
+                target = m.group(2)
+
+                matched_pkg = None
+                for pkg in sorted_pkgs:
+                    if target == pkg or target.startswith(pkg + "."):
+                        matched_pkg = pkg
+                        break
+                if matched_pkg is None:
+                    continue
+
+                wid, rdir = pkg_map[matched_pkg]
+                symbols: list[str] = []
+                tail = target[len(matched_pkg):].lstrip(".")
+                if tail and tail != "*":
+                    leaf = tail.rsplit(".", 1)[-1]
+                    if leaf and leaf != "*":
+                        symbols = [leaf]
+
+                line_no = idx + 1
+                scope = self._infer_brace_scope(lines, idx)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, symbols
+                ))
+
+        return refs
+
     # ---- cleanup -----------------------------------------------------------
 
     def cleanup(self, path: str) -> None:

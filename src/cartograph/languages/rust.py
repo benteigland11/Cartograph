@@ -34,7 +34,9 @@ println!/eprintln!/print!/process::exit/panic-at-init in src/.
 import glob as _glob
 import json as _json
 import os
+import re as _re
 import tempfile
+import tomllib as _tomllib
 
 from .base import LanguageEngine, _dep_bare_name, log
 
@@ -520,6 +522,284 @@ class RustEngine(LanguageEngine):
                     if m:
                         return m.group(1)
         return None
+
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_rust_comments(text: str) -> str:
+        """Strip // and /* */ (including nested) comments, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            # String literal
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            # Raw string literal r"..." or r#"..."#
+            if ch == 'r' and i + 1 < n and text[i + 1] in ('"', '#'):
+                j = i + 1
+                hashes = 0
+                while j < n and text[j] == '#':
+                    hashes += 1
+                    j += 1
+                if j < n and text[j] == '"':
+                    out.append(text[i:j + 1])
+                    i = j + 1
+                    end_seq = '"' + ('#' * hashes)
+                    end_idx = text.find(end_seq, i)
+                    if end_idx == -1:
+                        out.append(text[i:])
+                        break
+                    out.append(text[i:end_idx + len(end_seq)])
+                    i = end_idx + len(end_seq)
+                    continue
+            # Line comment
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            # Nested block comment
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                depth = 1
+                out.append('  ')
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == '/' and i + 1 < n and text[i + 1] == '*':
+                        depth += 1
+                        out.append('  ')
+                        i += 2
+                    elif text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                        depth -= 1
+                        out.append('  ')
+                        i += 2
+                    else:
+                        out.append('\n' if text[i] == '\n' else ' ')
+                        i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _extract_rust_use_symbols(tail: str) -> list[str]:
+        """Extract imported symbol names from the portion after `<crate>::`."""
+        if not tail:
+            return []
+        tail = tail.strip()
+        if tail == "*":
+            return []
+        # Handle brace lists like `{Foo, bar::Baz as Qux, self}`
+        brace_m = _re.search(r"\{([^}]*)\}", tail)
+        if brace_m:
+            syms: set[str] = set()
+            for part in brace_m.group(1).split(","):
+                item = part.strip()
+                if not item or item == "self" or item == "*":
+                    continue
+                item = _re.split(r"\s+as\s+", item)[0].strip()
+                leaf = item.split("::")[-1].strip()
+                if leaf and leaf not in ("self", "*"):
+                    syms.add(leaf)
+            return sorted(syms)
+        # Single path like `sub::Foo as Bar`
+        item = _re.split(r"\s+as\s+", tail)[0].strip()
+        leaf = item.split("::")[-1].strip()
+        if leaf and leaf not in ("self", "*"):
+            return [leaf]
+        return []
+
+    def _collect_rust_crate_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Rust crate identifiers to (widget_id, raw_dir)."""
+        crate_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = _re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets metadata + each widget's Cargo.toml
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "rust":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            pair = (wid, dir_name)
+            crate_map[_rust_crate_name(wid)] = pair
+            crate_map[_rust_crate_name(dir_name)] = pair
+            if dir_path:
+                pkg = self._cargo_package_name(dir_path)
+                if pkg:
+                    crate_map[_rust_crate_name(pkg)] = pair
+                # Also check [lib] name if specified
+                w_toml = os.path.join(dir_path, "Cargo.toml")
+                if os.path.isfile(w_toml):
+                    try:
+                        with open(w_toml, "rb") as f:
+                            w_data = _tomllib.load(f)
+                        lib_name = (w_data.get("lib") or {}).get("name")
+                        if isinstance(lib_name, str) and lib_name:
+                            crate_map[_rust_crate_name(lib_name)] = pair
+                    except Exception:
+                        pass
+
+        # 2. From project Cargo.toml and workspace members
+        manifests: list[str] = []
+        root_toml = os.path.join(project_root, "Cargo.toml")
+        if os.path.isfile(root_toml):
+            manifests.append(root_toml)
+            try:
+                with open(root_toml, "rb") as f:
+                    root_data = _tomllib.load(f)
+                members = (root_data.get("workspace") or {}).get("members") or []
+                for pat in members:
+                    if not isinstance(pat, str):
+                        continue
+                    for match in _glob.glob(os.path.join(project_root, pat)):
+                        m_toml = os.path.join(match, "Cargo.toml")
+                        if os.path.isfile(m_toml) and m_toml not in manifests:
+                            manifests.append(m_toml)
+            except Exception:
+                pass
+
+        for manifest_path in manifests:
+            try:
+                with open(manifest_path, "rb") as f:
+                    data = _tomllib.load(f)
+            except Exception:
+                continue
+            dep_tables: list[dict] = []
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                tbl = data.get(key)
+                if isinstance(tbl, dict):
+                    dep_tables.append(tbl)
+            ws_deps = (data.get("workspace") or {}).get("dependencies")
+            if isinstance(ws_deps, dict):
+                dep_tables.append(ws_deps)
+            targets = data.get("target")
+            if isinstance(targets, dict):
+                for t_cfg in targets.values():
+                    if isinstance(t_cfg, dict):
+                        for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                            tbl = t_cfg.get(key)
+                            if isinstance(tbl, dict):
+                                dep_tables.append(tbl)
+
+            for tbl in dep_tables:
+                for dep_key, dep_val in tbl.items():
+                    if not isinstance(dep_val, dict):
+                        continue
+                    dep_path = dep_val.get("path")
+                    if not isinstance(dep_path, str):
+                        continue
+                    norm_path = dep_path.replace("\\", "/")
+                    m = cg_path_re.search(norm_path)
+                    if not m:
+                        continue
+                    raw_dir = m.group(1)
+                    resolved = self._resolve_cg_dir(
+                        raw_dir, installed_widgets, include_uninstalled
+                    )
+                    if not resolved:
+                        continue
+                    crate_map[_rust_crate_name(dep_key)] = resolved
+                    pkg_override = dep_val.get("package")
+                    if isinstance(pkg_override, str) and pkg_override:
+                        crate_map[_rust_crate_name(pkg_override)] = resolved
+
+        return crate_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .rs files for widget crate usage via Cargo.toml path deps."""
+        crate_map = self._collect_rust_crate_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not crate_map and not installed_widgets and not include_uninstalled:
+            return []
+
+        use_re = _re.compile(
+            r"(?:^|[;\n{}])\s*(?:pub(?:\([^)]*\))?\s+)?use\s+"
+            r"(?:::\s*)?([A-Za-z_][A-Za-z0-9_]*)"
+            r"(?:\s*::\s*([^;]+?)|\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;"
+        )
+        extern_re = _re.compile(
+            r"\bextern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        path_attr_re = _re.compile(
+            r'#\[\s*path\s*=\s*"([^"]*cg[/\\]([A-Za-z0-9_.-]+)[^"]*)"\s*\]'
+        )
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_rust_comments(raw)
+            lines = cleaned.splitlines()
+
+            for m in use_re.finditer(cleaned):
+                crate = m.group(1)
+                if crate not in crate_map:
+                    continue
+                wid, rdir = crate_map[crate]
+                # Point to the `use` keyword line, not a preceding newline
+                kw_pos = cleaned.find("use", m.start(), m.end())
+                line_no = cleaned[:kw_pos].count("\n") + 1
+                scope = self._infer_brace_scope(lines, line_no - 1)
+                symbols = self._extract_rust_use_symbols(m.group(2) or "")
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, symbols
+                ))
+
+            for m in extern_re.finditer(cleaned):
+                crate = m.group(1)
+                if crate not in crate_map:
+                    continue
+                wid, rdir = crate_map[crate]
+                line_no = cleaned[:m.start()].count("\n") + 1
+                scope = self._infer_brace_scope(lines, line_no - 1)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, []
+                ))
+
+            for m in path_attr_re.finditer(cleaned):
+                raw_dir = m.group(2)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                wid, rdir = resolved
+                line_no = cleaned[:m.start()].count("\n") + 1
+                scope = self._infer_brace_scope(lines, line_no - 1)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, []
+                ))
+
+        return refs
 
     # ---- cleanup -----------------------------------------------------------
 

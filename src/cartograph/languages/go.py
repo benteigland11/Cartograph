@@ -477,6 +477,217 @@ class GoEngine(LanguageEngine):
                     return parts[1]
         return None
 
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_go_comments(text: str) -> str:
+        """Strip // and /* */ comments from Go source, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            if ch == '`':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '`':
+                        break
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                out.append('  ')
+                i += 2
+                while i < n:
+                    if text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                        out.append('  ')
+                        i += 2
+                        break
+                    out.append('\n' if text[i] == '\n' else ' ')
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def _collect_go_module_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Go module paths to (widget_id, raw_dir)."""
+        mod_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets' go.mod
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "go":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            if dir_path:
+                mod = self._go_module_name(dir_path)
+                if mod:
+                    mod_map[mod] = (wid, dir_name)
+
+        # 2. From project go.mod replace directives (single and grouped)
+        go_mod = os.path.join(project_root, "go.mod")
+        if os.path.isfile(go_mod):
+            try:
+                with open(go_mod, encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError:
+                content = ""
+
+            in_replace_block = False
+            for raw_line in content.splitlines():
+                line = raw_line.split("//", 1)[0].strip()
+                if not line:
+                    continue
+                if re.match(r"^replace\s*\($", line):
+                    in_replace_block = True
+                    continue
+                if in_replace_block:
+                    if line == ")":
+                        in_replace_block = False
+                        continue
+                    entry = line
+                elif line.startswith("replace "):
+                    entry = line[len("replace "):].strip()
+                else:
+                    continue
+
+                if "=>" not in entry:
+                    continue
+                lhs, rhs = entry.split("=>", 1)
+                lhs_parts = lhs.strip().split()
+                rhs_parts = rhs.strip().split()
+                if not lhs_parts or not rhs_parts:
+                    continue
+                mod_path = lhs_parts[0].strip('"')
+                target = rhs_parts[0].strip('"').replace("\\", "/")
+                m = cg_path_re.search(target)
+                if not m:
+                    continue
+                raw_dir = m.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if resolved:
+                    mod_map[mod_path] = resolved
+
+        return mod_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .go files for widget module imports via go.mod replace or cg/ paths."""
+        mod_map = self._collect_go_module_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not mod_map and not installed_widgets and not include_uninstalled:
+            return []
+
+        sorted_mods = sorted(mod_map.keys(), key=len, reverse=True)
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+        single_imp_re = re.compile(
+            r'^\s*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"'
+        )
+        block_start_re = re.compile(r"^\s*import\s*\(")
+        block_item_re = re.compile(r'^\s*(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_go_comments(raw)
+            lines = cleaned.splitlines()
+
+            in_import_block = False
+            for idx, line in enumerate(lines):
+                imp_path = None
+                if in_import_block:
+                    if ")" in line:
+                        # Check if an import sits on the same line before ')'
+                        before = line.split(")", 1)[0]
+                        m = block_item_re.match(before)
+                        if m:
+                            imp_path = m.group(1)
+                        in_import_block = False
+                    else:
+                        m = block_item_re.match(line)
+                        if m:
+                            imp_path = m.group(1)
+                else:
+                    if block_start_re.match(line):
+                        after = line.split("(", 1)[1]
+                        if ")" in after:
+                            m = block_item_re.match(after.split(")", 1)[0])
+                            if m:
+                                imp_path = m.group(1)
+                        else:
+                            in_import_block = True
+                    else:
+                        m = single_imp_re.match(line)
+                        if m:
+                            imp_path = m.group(1)
+
+                if not imp_path:
+                    continue
+
+                resolved = None
+                for mod in sorted_mods:
+                    if imp_path == mod or imp_path.startswith(mod + "/"):
+                        resolved = mod_map[mod]
+                        break
+                if resolved is None:
+                    m_cg = cg_path_re.search(imp_path.replace("\\", "/"))
+                    if m_cg:
+                        resolved = self._resolve_cg_dir(
+                            m_cg.group(1), installed_widgets, include_uninstalled
+                        )
+                if resolved is None:
+                    continue
+
+                wid, rdir = resolved
+                line_no = idx + 1
+                scope = self._infer_brace_scope(lines, idx)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, []
+                ))
+
+        return refs
+
     # ---- cleanup -----------------------------------------------------------
 
     def cleanup(self, path: str) -> None:
