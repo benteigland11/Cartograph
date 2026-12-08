@@ -536,7 +536,7 @@ def test_cli_checkin_autolinks_active_trail(tmp_path, monkeypatch, capsys):
             return {
                 "status": "success",
                 "action": "updated",
-                "widget_id": "json-parser",
+                "id": "json-parser",
                 "new_version": "1.0.1",
             }
 
