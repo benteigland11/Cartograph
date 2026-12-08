@@ -305,3 +305,164 @@ def test_widget_contamination_path_unchanged(tmp_path):
     # We don't assert the exact widget-engine output; just that dispatch
     # didn't error and returned a {blocks, warnings} dict.
     assert "blocks" in res and "warnings" in res
+
+
+# --- multi-language blueprint contamination --------------------------------
+
+
+def _bp_lang(root, bp_id, language, deps, files):
+    bp = root / bp_id.replace("-", "_")
+    bp.mkdir(parents=True, exist_ok=True)
+    (bp / "src").mkdir(exist_ok=True)
+    (bp / "tests").mkdir(exist_ok=True)
+    (bp / "examples").mkdir(exist_ok=True)
+    manifest = {
+        "id": bp_id,
+        "name": bp_id,
+        "language": language,
+        "version": "0.1.0",
+        "description": "test",
+        "tags": ["a"],
+        "dependencies": deps,
+        "domains": [],
+    }
+    (bp / "blueprint.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for relpath, content in files.items():
+        full = bp / relpath
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(textwrap.dedent(content), encoding="utf-8")
+    return bp
+
+
+def test_javascript_blueprint_contamination_sealed_api(tmp_path):
+    bp = _bp_lang(
+        tmp_path,
+        bp_id="bp-web-flow-javascript",
+        language="javascript",
+        deps=[{"id": "ui-button-javascript", "version": "1.0.0"}],
+        files={
+            "src/flow.js": (
+                "import { Button } from '../cg/ui-button-javascript/src/button.js';\n"
+                "import { Secret } from '../cg/ui-undeclared-javascript/src/s.js';\n"
+                "export const run = () => [Button, Secret];\n"
+            ),
+            "tests/flow.test.js": (
+                "import { Button } from '../cg/ui-button-javascript/src/button.js';\n"
+                "console.log(Button);\n"
+            ),
+            "examples/demo.js": (
+                "import { run } from '../src/flow.js';\n"
+                "console.log(run());\n"
+            ),
+        },
+    )
+    res = scan_contamination(str(bp))
+    blocks = res["blocks"]
+    undeclared = [b for b in blocks if "not a declared dependency" in b]
+    assert len(undeclared) == 1, undeclared
+    assert "ui-undeclared-javascript" in undeclared[0]
+    assert any("tests/" in b and "sealed API surface" in b for b in blocks), blocks
+
+
+def test_rust_blueprint_contamination_sealed_api(tmp_path):
+    # Place declared and undeclared Rust widgets under <project>/cg/
+    proj = tmp_path / "proj"
+    for wid, crate_name in (
+        ("backend-rate-limit-rust", "rate_limit"),
+        ("security-audit-rust", "audit_log"),
+    ):
+        wdir = proj / "cg" / wid
+        (wdir / "src").mkdir(parents=True, exist_ok=True)
+        (wdir / "widget.json").write_text(
+            json.dumps({
+                "meta": {"id": wid, "version": "1.0.0", "domain": "backend"},
+                "tech_stack": {"language": "rust"},
+            }),
+            encoding="utf-8",
+        )
+        (wdir / "Cargo.toml").write_text(
+            f'[package]\nname = "{crate_name}"\nversion = "1.0.0"\n',
+            encoding="utf-8",
+        )
+
+    bp = _bp_lang(
+        proj / "cg",
+        bp_id="bp-auth-rust",
+        language="rust",
+        deps=[{"id": "backend-rate-limit-rust", "version": "1.0.0"}],
+        files={
+            "Cargo.toml": (
+                '[package]\nname = "bp_auth"\nversion = "0.1.0"\n'
+                '[dependencies]\n'
+                'rate_limit = { path = "../backend-rate-limit-rust" }\n'
+                'audit_log = { path = "../security-audit-rust" }\n'
+            ),
+            "src/lib.rs": (
+                "use rate_limit::check;\n"
+                "use audit_log::record;\n"
+                "pub fn run() { check(); record(); }\n"
+            ),
+            "tests/integration.rs": (
+                "use rate_limit::check;\n"
+                "#[test]\nfn it_works() { check(); }\n"
+            ),
+            "examples/demo.rs": "fn main() {}\n",
+        },
+    )
+    res = scan_contamination(str(bp))
+    blocks = res["blocks"]
+    assert any("security-audit-rust" in b or "audit_log" in b for b in blocks), blocks
+    assert any("not a declared dependency" in b for b in blocks), blocks
+    assert any("tests/" in b and "sealed API surface" in b for b in blocks), blocks
+
+
+def test_go_blueprint_contamination_sealed_api(tmp_path):
+    proj = tmp_path / "proj"
+    for wid, mod_path in (
+        ("backend-cache-go", "example.com/cg/cache"),
+        ("backend-metrics-go", "example.com/cg/metrics"),
+    ):
+        wdir = proj / "cg" / wid
+        (wdir / "src").mkdir(parents=True, exist_ok=True)
+        (wdir / "widget.json").write_text(
+            json.dumps({
+                "meta": {"id": wid, "version": "1.0.0", "domain": "backend"},
+                "tech_stack": {"language": "go"},
+            }),
+            encoding="utf-8",
+        )
+        (wdir / "go.mod").write_text(f"module {mod_path}\n\ngo 1.22\n", encoding="utf-8")
+
+    bp = _bp_lang(
+        proj / "cg",
+        bp_id="bp-service-go",
+        language="go",
+        deps=[{"id": "backend-cache-go", "version": "1.0.0"}],
+        files={
+            "go.mod": (
+                "module example.com/bp/service\n\n"
+                "go 1.22\n\n"
+                "replace example.com/cg/cache => ../backend-cache-go\n"
+                "replace example.com/cg/metrics => ../backend-metrics-go\n"
+            ),
+            "src/service.go": (
+                'package service\n'
+                'import (\n'
+                '    "example.com/cg/cache"\n'
+                '    "example.com/cg/metrics"\n'
+                ')\n'
+                'func Run() { _ = cache.Get; _ = metrics.Inc }\n'
+            ),
+            "tests/service_test.go": (
+                'package service\n'
+                'import "example.com/cg/cache"\n'
+                'func TestRun() { _ = cache.Get }\n'
+            ),
+            "examples/main.go": "package main\nfunc main() {}\n",
+        },
+    )
+    res = scan_contamination(str(bp))
+    blocks = res["blocks"]
+    assert any("backend-metrics-go" in b or "metrics" in b for b in blocks), blocks
+    assert any("not a declared dependency" in b for b in blocks), blocks
+    assert any("tests/" in b and "sealed API surface" in b for b in blocks), blocks

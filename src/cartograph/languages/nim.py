@@ -310,6 +310,266 @@ class NimEngine(LanguageEngine):
                     "error": (res.stderr or res.stdout or "").strip()}
         return {"passed": True}
 
+    # -- Widget usage scanning --
+
+    @staticmethod
+    def _strip_nim_comments(text: str) -> str:
+        """Strip # line comments and #[ ... ]# block comments, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                if text[i:i + 3] == '"""':
+                    out.append('"""')
+                    i += 3
+                    while i < n:
+                        if text[i:i + 3] == '"""':
+                            out.append('"""')
+                            i += 3
+                            break
+                        out.append(text[i])
+                        i += 1
+                    continue
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            if ch == '#' and i + 1 < n and text[i + 1] == '[':
+                depth = 1
+                out.append('  ')
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == '#' and i + 1 < n and text[i + 1] == '[':
+                        depth += 1
+                        out.append('  ')
+                        i += 2
+                    elif text[i] == ']' and i + 1 < n and text[i + 1] == '#':
+                        depth -= 1
+                        out.append('  ')
+                        i += 2
+                    else:
+                        out.append('\n' if text[i] == '\n' else ' ')
+                        i += 1
+                continue
+            if ch == '#':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _infer_nim_scope(lines: list[str], target_idx: int) -> str:
+        """Infer enclosing Nim proc/func/method/template/macro scope by indentation."""
+        if target_idx < 0 or target_idx >= len(lines):
+            return "module"
+        target_line = lines[target_idx]
+        target_indent = len(target_line) - len(target_line.lstrip(" "))
+        if target_indent == 0:
+            return "module"
+
+        decl_re = re.compile(
+            r"^\s*(?:proc|func|method|template|macro|iterator)\s+([A-Za-z_][A-Za-z0-9_]*)"
+        )
+        scopes: list[tuple[int, str]] = []
+        min_indent = target_indent
+        for idx in range(target_idx - 1, -1, -1):
+            line = lines[idx]
+            stripped = line.strip()
+            if not stripped:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent < min_indent:
+                m = decl_re.match(line)
+                if m:
+                    scopes.append((indent, m.group(1)))
+                min_indent = indent
+                if indent == 0:
+                    break
+        if not scopes:
+            return "module"
+        scopes.reverse()
+        return ".".join(name for _, name in scopes)
+
+    @staticmethod
+    def _extract_nim_stems(widget_dir: str) -> set[str]:
+        """Return Nim module stems found under a widget's src/ directory."""
+        stems: set[str] = set()
+        src_dir = os.path.join(widget_dir, "src")
+        if not os.path.isdir(src_dir):
+            return stems
+        for nf in _glob.glob(os.path.join(src_dir, "**", "*.nim"), recursive=True):
+            rel = os.path.relpath(nf, src_dir).replace("\\", "/")
+            rel_stem = os.path.splitext(rel)[0]
+            base_stem = os.path.splitext(os.path.basename(nf))[0]
+            if rel_stem:
+                stems.add(rel_stem)
+            if base_stem:
+                stems.add(base_stem)
+        return stems
+
+    def _collect_nim_module_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Nim module stems to (widget_id, raw_dir)."""
+        mod_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets' src/*.nim stems
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "nim":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            for stem in self._extract_nim_stems(dir_path):
+                mod_map[stem] = (wid, dir_name)
+
+        # 2. From project nim.cfg / *.nim.cfg / config.nims / *.nimble
+        cfg_files = (
+            _glob.glob(os.path.join(project_root, "*.nim.cfg"))
+            + _glob.glob(os.path.join(project_root, "*.nimble"))
+        )
+        for fixed in ("nim.cfg", "config.nims"):
+            fp = os.path.join(project_root, fixed)
+            if os.path.isfile(fp):
+                cfg_files.append(fp)
+
+        path_flag_re = re.compile(r'--path\s*[:=]\s*["\']?([^"\'\s)]+)')
+        switch_re = re.compile(r'switch\(\s*"path"\s*,\s*"([^"]+)"\s*\)')
+
+        for cfg in cfg_files:
+            try:
+                with open(cfg, encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            paths = path_flag_re.findall(content) + switch_re.findall(content)
+            for p in paths:
+                norm = p.replace("\\", "/")
+                m = cg_path_re.search(norm)
+                if not m:
+                    continue
+                raw_dir = m.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                widget_dir = os.path.join(project_root, "cg", raw_dir)
+                stems = self._extract_nim_stems(widget_dir)
+                if not stems:
+                    slug = raw_dir.replace("-", "_")
+                    stems = {slug, f"{slug}_lib"}
+                for stem in stems:
+                    mod_map[stem] = resolved
+
+        return mod_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .nim files for direct cg/ imports and --path indirected module imports."""
+        mod_map = self._collect_nim_module_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not mod_map and not installed_widgets and not include_uninstalled:
+            return []
+
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+        from_re = re.compile(
+            r'^\s*from\s+(?:"([^"]+)"|([^\s]+))\s+import\s+(.+)$'
+        )
+        imp_re = re.compile(r"^\s*(?:import|include)\s+(.+)$")
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_nim_comments(raw)
+            lines = cleaned.splitlines()
+
+            for idx, line in enumerate(lines):
+                m_from = from_re.match(line)
+                if m_from:
+                    mod_raw = (m_from.group(1) or m_from.group(2) or "").strip()
+                    syms_raw = m_from.group(3).strip()
+                    symbols = sorted({
+                        s.strip().split()[0]
+                        for s in syms_raw.split(",")
+                        if s.strip() and s.strip() != "nil"
+                    })
+                    resolved = None
+                    m_cg = cg_path_re.search(mod_raw.replace("\\", "/"))
+                    if m_cg:
+                        resolved = self._resolve_cg_dir(
+                            m_cg.group(1), installed_widgets, include_uninstalled
+                        )
+                    elif mod_raw in mod_map:
+                        resolved = mod_map[mod_raw]
+                    if resolved:
+                        wid, rdir = resolved
+                        scope = self._infer_nim_scope(lines, idx)
+                        refs.append(self._make_usage_ref(
+                            fpath, project_root, idx + 1, scope, wid, rdir, symbols
+                        ))
+                    continue
+
+                m_imp = imp_re.match(line)
+                if not m_imp:
+                    continue
+                body = m_imp.group(1).strip()
+                # Handle `import mod except sym1, sym2`
+                body = re.split(r"\bexcept\b", body, maxsplit=1)[0].strip()
+                for part in body.split(","):
+                    item = part.strip()
+                    if not item:
+                        continue
+                    # Drop `as alias`
+                    item = re.split(r"\bas\b", item, maxsplit=1)[0].strip()
+                    item = item.strip('"').strip("'")
+                    if not item or item.startswith("std/"):
+                        continue
+                    resolved = None
+                    m_cg = cg_path_re.search(item.replace("\\", "/"))
+                    if m_cg:
+                        resolved = self._resolve_cg_dir(
+                            m_cg.group(1), installed_widgets, include_uninstalled
+                        )
+                    elif item in mod_map:
+                        resolved = mod_map[item]
+                    if resolved:
+                        wid, rdir = resolved
+                        scope = self._infer_nim_scope(lines, idx)
+                        refs.append(self._make_usage_ref(
+                            fpath, project_root, idx + 1, scope, wid, rdir, []
+                        ))
+
+        return refs
+
     def cleanup(self, path: str) -> None:
         self._cleanup_nimble_dir()
         self._cleanup_nimcache_dir()

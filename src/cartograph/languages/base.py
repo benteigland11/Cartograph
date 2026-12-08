@@ -121,6 +121,7 @@ class LanguageEngine:
     # find_test_files, and example_filename automatically.
 
     file_ext: str = ""               # e.g. "lua", "nim", "js" - the source file extension
+    usage_extensions: tuple[str, ...] = ()  # override for multi-ext usage scanning
     toolchain: dict = {}             # {"binary": "install hint"} - checked by check_available()
     test_command: list = []          # e.g. ["lua", "tests/run_tests.lua"] - run from widget root
     example_command: list = []       # e.g. ["lua"] - example file path is appended
@@ -769,3 +770,225 @@ class LanguageEngine:
                         f"use '{dep}>=<version>' for reproducibility"
                     )
         return errors
+
+    # ------------------------------------------------------------------ widget usage scanning
+
+    def source_extensions(self) -> tuple[str, ...]:
+        """Return dotless lowercase source extensions scanned for widget usage."""
+        if self.usage_extensions:
+            return tuple(e.lstrip(".").lower() for e in self.usage_extensions if e)
+        if self.file_ext:
+            return (self.file_ext.lstrip(".").lower(),)
+        return ()
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan source files for references to installed Cartograph widgets.
+
+        Returns a list of ref dicts:
+            {
+                "file": rel_posix_path,
+                "line": int,
+                "scope": str,
+                "widget_id": str | None,
+                "raw_dir": str | None,
+                "symbols": list[str],
+            }
+        Override per language engine. Base returns [].
+        """
+        return []
+
+    @staticmethod
+    def _resolve_cg_dir(
+        raw_dir: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> tuple[str, str] | None:
+        """Resolve a raw `cg/<dir>` basename to `(widget_id, raw_dir)` or None.
+
+        Matches against `installed_widgets` by dir_name, canonical widget_id,
+        hyphenated form, or underscored form. When `include_uninstalled` is
+        True, unmatched directories still resolve to `(normalized_id, raw_dir)`.
+        """
+        cleaned = (raw_dir or "").strip().strip("/\\")
+        if not cleaned:
+            return None
+        norm = cleaned.replace("_", "-")
+        if installed_widgets:
+            for wid, info in installed_widgets.items():
+                canonical = (info.get("widget_id") if isinstance(info, dict) else None) or wid
+                canonical_norm = canonical.replace("_", "-")
+                dir_name = info.get("dir_name", "") if isinstance(info, dict) else ""
+                if (
+                    cleaned == dir_name
+                    or cleaned == canonical
+                    or cleaned == canonical_norm
+                    or cleaned == canonical_norm.replace("-", "_")
+                    or norm == canonical_norm
+                ):
+                    return (canonical_norm, cleaned)
+        if include_uninstalled:
+            return (norm, cleaned)
+        return None
+
+    @staticmethod
+    def _make_usage_ref(
+        fpath: str,
+        project_root: str,
+        line: int,
+        scope: str,
+        widget_id: str | None,
+        raw_dir: str | None,
+        symbols: list[str] | set[str] | tuple[str, ...] | None = None,
+    ) -> dict:
+        """Build a normalized widget usage reference dict."""
+        if project_root:
+            try:
+                rel = os.path.relpath(fpath, project_root)
+            except ValueError:
+                rel = fpath
+        else:
+            rel = fpath
+        rel_posix = rel.replace("\\", "/")
+        clean_symbols = sorted({s for s in (symbols or ()) if s})
+        return {
+            "file": rel_posix,
+            "line": int(line),
+            "scope": scope or "module",
+            "widget_id": widget_id,
+            "raw_dir": raw_dir,
+            "symbols": clean_symbols,
+        }
+
+    @staticmethod
+    def _infer_brace_scope(lines: list[str], target_line_idx: int) -> str:
+        """Lightweight enclosing function/class/module tracker for brace languages.
+
+        `target_line_idx` is a 0-based index into `lines`. Returns a dotted
+        scope name like `AuthService.login`, `handleRequest`, or `module`.
+        """
+        if not lines or target_line_idx < 0:
+            return "module"
+        limit = min(target_line_idx, len(lines) - 1)
+
+        control_keywords = frozenset({
+            "if", "else", "for", "foreach", "while", "switch", "catch", "try",
+            "finally", "with", "do", "match", "loop", "when", "return", "new",
+            "sizeof", "typeof", "using", "lock", "checked", "unchecked", "fixed",
+            "case", "default", "synchronized", "unsafe", "defer", "select",
+        })
+        type_re = re.compile(
+            r"\b(?:class|struct|interface|trait|enum|namespace|module)\s+([A-Za-z_]\w*)"
+        )
+        impl_re = re.compile(
+            r"\bimpl\b(?:<[^>]*>)?\s+(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:<[^>]*>)?\s+for\s+)?([A-Za-z_]\w*)"
+        )
+        func_kw_re = re.compile(
+            r"\b(?:function|fn|func|sub)\s+(?:\([^)]*\)\s*)?([A-Za-z_$]\w*)\s*(?:<[^>]*>)?\s*\("
+        )
+        arrow_re = re.compile(
+            r"\b(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$]\w*)\s*=>"
+        )
+        method_re = re.compile(
+            r"^\s*(?:(?:public|private|protected|internal|static|async|override|virtual|"
+            r"abstract|final|export|default|readonly|inline|extern|pub(?:\([^)]*\))?|"
+            r"get|set|[\w<>\[\]?.,\s]+?)\s+)?([A-Za-z_$]\w*)\s*(?:<[^>]*>)?\s*\([^;]*$"
+        )
+
+        depth = 0
+        stack: list[tuple[str, int]] = []  # (name, open_depth)
+        pending_name: str | None = None
+        in_block_comment = False
+
+        def _strip_line_for_braces(text: str) -> str:
+            nonlocal in_block_comment
+            out: list[str] = []
+            i = 0
+            n = len(text)
+            quote = ""
+            while i < n:
+                ch = text[i]
+                nxt = text[i + 1] if i + 1 < n else ""
+                if in_block_comment:
+                    if ch == "*" and nxt == "/":
+                        in_block_comment = False
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if quote:
+                    if ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = ""
+                    i += 1
+                    continue
+                if ch == "/" and nxt == "/":
+                    break
+                if ch == "/" and nxt == "*":
+                    in_block_comment = True
+                    i += 2
+                    continue
+                if ch in ("'", '"', "`"):
+                    quote = ch
+                    i += 1
+                    continue
+                out.append(ch)
+                i += 1
+            return "".join(out)
+
+        def _extract_decl_name(cleaned: str) -> str | None:
+            for rx in (type_re, impl_re, func_kw_re, arrow_re):
+                m = rx.search(cleaned)
+                if m:
+                    name = m.group(1)
+                    if name not in control_keywords:
+                        return name
+            if "(" in cleaned and not cleaned.lstrip().startswith((".", "return ", "throw ")):
+                m = method_re.match(cleaned)
+                if m:
+                    name = m.group(1)
+                    if name not in control_keywords:
+                        return name
+            return None
+
+        for idx in range(limit + 1):
+            cleaned = _strip_line_for_braces(lines[idx])
+            if idx == limit:
+                # Account for leading closing braces on the target line itself
+                stripped = cleaned.lstrip()
+                lead_closes = 0
+                for ch in stripped:
+                    if ch == "}":
+                        lead_closes += 1
+                    else:
+                        break
+                eff_depth = max(0, depth - lead_closes)
+                active = [name for name, open_d in stack if open_d <= eff_depth]
+                return ".".join(active) if active else "module"
+
+            decl_name = _extract_decl_name(cleaned)
+            if decl_name:
+                pending_name = decl_name
+
+            for ch in cleaned:
+                if ch == "{":
+                    depth += 1
+                    if pending_name:
+                        stack.append((pending_name, depth))
+                        pending_name = None
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+                    while stack and stack[-1][1] > depth:
+                        stack.pop()
+                elif ch == ";":
+                    pending_name = None
+
+        return ".".join(name for name, _ in stack) if stack else "module"

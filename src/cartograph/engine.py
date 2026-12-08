@@ -876,6 +876,15 @@ class Cartograph:
     def all_blueprint_status(self, target_dir):
         from .blueprint_status import all_blueprint_status
         return all_blueprint_status(self, target_dir)
+
+    def blueprint_candidates(self, target_dir, language=None, min_widgets=2, limit=10):
+        from .blueprint_candidates import find_blueprint_candidates
+        return find_blueprint_candidates(
+            target_dir,
+            language=language,
+            min_widgets=min_widgets,
+            limit=limit,
+        )
     def install(self, widget_id, target_dir, version=None):
         widget_id = normalize_widget_id(widget_id)
         from .blueprints import is_blueprint_id

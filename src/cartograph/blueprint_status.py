@@ -8,8 +8,8 @@ Per blueprint:
 
 Across the project's cg/:
   - List leaves no installed blueprint references. We never auto-remove
-    them — the user's app code may import them. Surfaced for the agent
-    or human to triage.
+    them - the user's app code may import them. Surfaced for the agent
+    or human to triage, alongside glue-usage classification.
 """
 
 import json
@@ -125,18 +125,120 @@ def orphan_leaves(target_dir):
     return sorted(set(leaves) - referenced)
 
 
+def classify_glue_usage(target_dir):
+    """Classify installed leaf widgets by blueprint and glue-code usage.
+
+    Returns:
+        {
+            "orphans": list[str],
+            "orphan_leaves_used_by_glue": list[dict],
+            "orphan_leaves_unused": list[str],
+            "unused_widgets": list[str],
+        }
+    """
+    from .engine import DEFAULT_INSTALL_DIR, normalize_widget_id
+    from .widget_usage import scan_project_widget_usage
+
+    cg_root = os.path.join(target_dir, DEFAULT_INSTALL_DIR)
+    if not os.path.isdir(cg_root):
+        return {
+            "orphans": [],
+            "orphan_leaves_used_by_glue": [],
+            "orphan_leaves_unused": [],
+            "unused_widgets": [],
+        }
+
+    all_leaves: set[str] = set()
+    bp_referenced: set[str] = set()
+    has_blueprint = False
+
+    for entry in os.listdir(cg_root):
+        edir = os.path.join(cg_root, entry)
+        wjson = os.path.join(edir, "widget.json")
+        bjson = os.path.join(edir, "blueprint.json")
+        if os.path.isfile(bjson):
+            has_blueprint = True
+            try:
+                with open(bjson, encoding="utf-8") as f:
+                    data = json.load(f)
+                for d in data.get("dependencies", []) or []:
+                    if isinstance(d, dict) and d.get("id"):
+                        bp_referenced.add(normalize_widget_id(d["id"]))
+            except (OSError, json.JSONDecodeError):
+                continue
+        elif os.path.isfile(wjson):
+            try:
+                with open(wjson, encoding="utf-8") as f:
+                    data = json.load(f)
+                wid = (data.get("meta") or data).get("id")
+                if wid:
+                    all_leaves.add(normalize_widget_id(wid))
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    if not all_leaves:
+        return {
+            "orphans": [],
+            "orphan_leaves_used_by_glue": [],
+            "orphan_leaves_unused": [],
+            "unused_widgets": [],
+        }
+
+    refs = scan_project_widget_usage(target_dir, include_blueprints=False)
+    glue_files: dict[str, set[str]] = {}
+    glue_counts: dict[str, int] = {}
+    for ref in refs:
+        wid = ref.get("widget_id")
+        if not wid:
+            continue
+        wid = normalize_widget_id(wid)
+        if wid not in all_leaves:
+            continue
+        glue_files.setdefault(wid, set()).add(ref["file"])
+        glue_counts[wid] = glue_counts.get(wid, 0) + 1
+
+    orphans = sorted(all_leaves - bp_referenced) if has_blueprint else []
+    orphan_used_by_glue = [
+        {
+            "widget_id": wid,
+            "files": sorted(glue_files[wid]),
+            "ref_count": glue_counts[wid],
+        }
+        for wid in orphans
+        if wid in glue_files
+    ]
+    orphan_unused = [wid for wid in orphans if wid not in glue_files]
+    unused_widgets = sorted(
+        wid for wid in all_leaves
+        if wid not in bp_referenced and wid not in glue_files
+    )
+
+    return {
+        "orphans": orphans,
+        "orphan_leaves_used_by_glue": orphan_used_by_glue,
+        "orphan_leaves_unused": orphan_unused,
+        "unused_widgets": unused_widgets,
+    }
+
+
 def all_blueprint_status(carto, target_dir):
-    """Status for every installed blueprint + project-wide orphans.
+    """Status for every installed blueprint + project-wide orphans and glue usage.
 
     Used by the listing form of `cartograph status` to surface blueprint
-    pin-health alongside widget status and to flag orphan leaves once
+    pin-health alongside widget status and to flag orphan/unused leaves once
     per call.
     """
     from .engine import DEFAULT_INSTALL_DIR
 
     cg_root = os.path.join(target_dir, DEFAULT_INSTALL_DIR)
     if not os.path.isdir(cg_root):
-        return {"blueprints": [], "orphans": []}
+        return {
+            "blueprints": [],
+            "orphans": [],
+            "orphan_leaves_used_by_glue": [],
+            "orphan_leaves_unused": [],
+            "unused_widgets": [],
+        }
 
     statuses: list[dict] = []
     for entry in os.listdir(cg_root):
@@ -152,7 +254,14 @@ def all_blueprint_status(carto, target_dir):
             continue
         statuses.append(blueprint_status(carto, bp_id, target_dir))
 
-    return {"blueprints": statuses, "orphans": orphan_leaves(target_dir)}
+    usage = classify_glue_usage(target_dir)
+    return {
+        "blueprints": statuses,
+        "orphans": usage["orphans"],
+        "orphan_leaves_used_by_glue": usage["orphan_leaves_used_by_glue"],
+        "orphan_leaves_unused": usage["orphan_leaves_unused"],
+        "unused_widgets": usage["unused_widgets"],
+    }
 
 
 # --- helpers --------------------------------------------------------------

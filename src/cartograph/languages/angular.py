@@ -629,3 +629,19 @@ class AngularEngine(LanguageEngine):
             return next(iter(config.get("projects", {})), None)
         except Exception:
             return None
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        from .javascript import scan_js_widget_usage
+        return scan_js_widget_usage(
+            files,
+            project_root,
+            installed_widgets=installed_widgets,
+            include_uninstalled=include_uninstalled,
+        )

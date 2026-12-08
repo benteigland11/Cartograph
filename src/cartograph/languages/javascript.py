@@ -8,9 +8,11 @@ Source scanning is handled by scanners/js_scanner.js (native JS) for
 string/comment/template-literal-aware detection.
 """
 
+import bisect
 import glob as _glob
 import json
 import os
+import re
 
 from .base import LanguageEngine, _dep_bare_name, log
 
@@ -132,6 +134,7 @@ class JavaScriptEngine(LanguageEngine):
     aliases = ["js"]
     validation_version = 2
     file_ext = "js"
+    usage_extensions = ("js", "jsx", "mjs", "cjs")
     toolchain = {
         "node": "Install Node.js 18+ - nodejs.org",
         "npx": "Reinstall Node.js - npx ships with it",
@@ -461,11 +464,27 @@ class JavaScriptEngine(LanguageEngine):
     def cleanup(self, path: str) -> None:
         self._cleanup_artifact_dirs(path)
 
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        return scan_js_widget_usage(
+            files,
+            project_root,
+            installed_widgets=installed_widgets,
+            include_uninstalled=include_uninstalled,
+        )
+
 
 class TypeScriptEngine(JavaScriptEngine):
     name = "typescript"
     aliases = ["ts"]
     file_ext = "ts"
+    usage_extensions = ("ts", "tsx", "mts", "cts")
 
     def scaffold(self, target_dir, module_name, display_name, **kwargs):
         # Let JS scaffold handle package.json and vitest config (domain branching for happy-dom)
@@ -489,3 +508,260 @@ class TypeScriptEngine(JavaScriptEngine):
                 if os.path.exists(candidate):
                     return f"example_usage.{ext}"
         return "example_usage.ts"
+
+
+# ------------------------------------------------------------------ widget usage scanning
+
+_JS_CG_PATH_RE = re.compile(r"(?:^|[\\/])cg[\\/]([^/\\'\")\s]+)")
+_JS_FILE_DEP_RE = re.compile(r"^file:(?:.*/)?cg/([^/\\]+)", re.IGNORECASE)
+_JS_IMPORT_FROM_RE = re.compile(
+    r"""\bimport\s+(?:type\s+)?([^;{}\n]*?(?:\{[^}]*\}[^;{}\n]*?)?)\s+from\s+["']([^"']+)["']"""
+)
+_JS_IMPORT_SIDE_RE = re.compile(r"""\bimport\s+["']([^"']+)["']""")
+_JS_EXPORT_FROM_RE = re.compile(
+    r"""\bexport\s+(?:type\s+)?(\*(?:\s+as\s+[A-Za-z_$]\w*)?|\{[^}]*\})\s+from\s+["']([^"']+)["']"""
+)
+_JS_REQUIRE_RE = re.compile(r"""\brequire\s*\(\s*["']([^"']+)["']\s*\)""")
+_JS_DYNAMIC_IMPORT_RE = re.compile(r"""\bimport\s*\(\s*["']([^"']+)["']\s*\)""")
+
+
+def _strip_js_comments_with_strings(code: str) -> tuple[str, list[int], list[int]]:
+    """Strip // and /* */ comments preserving newlines; return (stripped, str_starts, str_ends)."""
+    out: list[str] = []
+    str_starts: list[int] = []
+    str_ends: list[int] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            str_starts.append(start)
+            str_ends.append(i)
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and code[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n:
+                if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    break
+                out.append("\n" if code[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), str_starts, str_ends
+
+
+def _pos_in_spans(pos: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _load_js_manifest_aliases(project_root: str) -> dict[str, str]:
+    """Read package.json `file:cg/<dir>` deps and tsconfig/jsconfig `paths` aliases."""
+    aliases: dict[str, str] = {}
+    if not project_root:
+        return aliases
+
+    pkg_path = os.path.join(project_root, "package.json")
+    if os.path.isfile(pkg_path):
+        try:
+            with open(pkg_path, encoding="utf-8") as f:
+                pkg = json.load(f)
+            if isinstance(pkg, dict):
+                for section in (
+                    "dependencies",
+                    "devDependencies",
+                    "peerDependencies",
+                    "optionalDependencies",
+                ):
+                    deps = pkg.get(section)
+                    if not isinstance(deps, dict):
+                        continue
+                    for name, spec in deps.items():
+                        if not isinstance(spec, str):
+                            continue
+                        norm_spec = spec.strip().replace("\\", "/")
+                        m = _JS_FILE_DEP_RE.match(norm_spec)
+                        if m:
+                            aliases[name] = m.group(1)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    for cfg_name in ("tsconfig.json", "jsconfig.json"):
+        cfg_path = os.path.join(project_root, cfg_name)
+        if not os.path.isfile(cfg_path):
+            continue
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                raw_cfg = f.read()
+            cleaned_cfg, _, _ = _strip_js_comments_with_strings(raw_cfg)
+            cleaned_cfg = re.sub(r",\s*([}\]])", r"\1", cleaned_cfg)
+            cfg = json.loads(cleaned_cfg)
+            paths = (cfg.get("compilerOptions") or {}).get("paths")
+            if not isinstance(paths, dict):
+                continue
+            for alias_key, targets in paths.items():
+                if not isinstance(targets, list):
+                    continue
+                prefix = alias_key[:-2] if alias_key.endswith("/*") else alias_key
+                prefix = prefix.rstrip("/")
+                if not prefix:
+                    continue
+                for target in targets:
+                    if not isinstance(target, str):
+                        continue
+                    m = _JS_CG_PATH_RE.search(target.replace("\\", "/"))
+                    if m:
+                        aliases[prefix] = m.group(1)
+                        break
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+
+    return aliases
+
+
+def _parse_js_clause_symbols(clause: str) -> list[str]:
+    """Extract imported/exported symbol names from an ES import/export clause."""
+    symbols: list[str] = []
+    text = clause.strip()
+    if not text:
+        return symbols
+
+    brace_m = re.search(r"\{([^}]*)\}", text)
+    if brace_m:
+        for item in brace_m.group(1).split(","):
+            part = re.sub(r"^\s*type\s+", "", item).strip()
+            if not part:
+                continue
+            sym = re.split(r"\s+as\s+", part)[0].strip()
+            if sym:
+                symbols.append(sym)
+        outside = (text[: brace_m.start()] + text[brace_m.end():]).strip(" ,")
+    else:
+        outside = text
+
+    if outside:
+        ns_m = re.match(r"^\*\s+as\s+([A-Za-z_$]\w*)$", outside)
+        if ns_m:
+            symbols.append(ns_m.group(1))
+        elif outside == "*":
+            symbols.append("*")
+        else:
+            default_name = re.sub(r"^type\s+", "", outside).split(",")[0].strip()
+            if default_name and re.match(r"^[A-Za-z_$]\w*$", default_name):
+                symbols.append(default_name)
+
+    return symbols
+
+
+def _resolve_js_spec(
+    spec: str,
+    aliases: dict[str, str],
+    installed_widgets: dict[str, dict] | None,
+    include_uninstalled: bool,
+) -> tuple[str, str] | None:
+    norm = spec.strip().replace("\\", "/")
+    m = _JS_CG_PATH_RE.search(norm)
+    if m:
+        return LanguageEngine._resolve_cg_dir(
+            m.group(1), installed_widgets, include_uninstalled
+        )
+    for alias in sorted(aliases.keys(), key=len, reverse=True):
+        if norm == alias or norm.startswith(alias + "/"):
+            return LanguageEngine._resolve_cg_dir(
+                aliases[alias], installed_widgets, include_uninstalled
+            )
+    return None
+
+
+def scan_js_widget_usage(
+    files: list[str],
+    project_root: str,
+    installed_widgets: dict[str, dict] | None = None,
+    *,
+    include_uninstalled: bool = False,
+) -> list[dict]:
+    """Scan JS/TS/Angular files for Cartograph widget imports and requires."""
+    aliases = _load_js_manifest_aliases(project_root)
+    refs: list[dict] = []
+
+    for fpath in files:
+        try:
+            with open(fpath, encoding="utf-8", errors="replace") as f:
+                code = f.read()
+        except OSError:
+            continue
+
+        stripped, str_starts, str_ends = _strip_js_comments_with_strings(code)
+        orig_lines = code.splitlines()
+
+        matches: list[tuple[int, str, list[str]]] = []
+
+        for m in _JS_IMPORT_FROM_RE.finditer(stripped):
+            if _pos_in_spans(m.start(), str_starts, str_ends):
+                continue
+            matches.append((m.start(), m.group(2), _parse_js_clause_symbols(m.group(1))))
+
+        for m in _JS_IMPORT_SIDE_RE.finditer(stripped):
+            if _pos_in_spans(m.start(), str_starts, str_ends):
+                continue
+            matches.append((m.start(), m.group(1), []))
+
+        for m in _JS_EXPORT_FROM_RE.finditer(stripped):
+            if _pos_in_spans(m.start(), str_starts, str_ends):
+                continue
+            matches.append((m.start(), m.group(2), _parse_js_clause_symbols(m.group(1))))
+
+        for m in _JS_REQUIRE_RE.finditer(stripped):
+            if _pos_in_spans(m.start(), str_starts, str_ends):
+                continue
+            matches.append((m.start(), m.group(1), []))
+
+        for m in _JS_DYNAMIC_IMPORT_RE.finditer(stripped):
+            if _pos_in_spans(m.start(), str_starts, str_ends):
+                continue
+            matches.append((m.start(), m.group(1), []))
+
+        matches.sort(key=lambda item: item[0])
+        for pos, spec, symbols in matches:
+            resolved = _resolve_js_spec(
+                spec, aliases, installed_widgets, include_uninstalled
+            )
+            if not resolved:
+                continue
+            wid, raw_dir = resolved
+            line_no = stripped[:pos].count("\n") + 1
+            scope = LanguageEngine._infer_brace_scope(orig_lines, line_no - 1)
+            refs.append(
+                LanguageEngine._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, raw_dir, symbols
+                )
+            )
+
+    return refs

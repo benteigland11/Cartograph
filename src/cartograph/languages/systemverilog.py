@@ -310,6 +310,7 @@ class SystemVerilogEngine(LanguageEngine):
     name = "systemverilog"
     aliases = ["sv", "verilog"]
     file_ext = "sv"
+    usage_extensions = ("sv", "svh", "v")
     validation_version = 1
 
     toolchain = {
@@ -604,6 +605,188 @@ class SystemVerilogEngine(LanguageEngine):
             os.path.join(examples_dir, "example_usage.sv"),
             _SV_EXAMPLE.format(module_name=module_name, display_name=display_name),
         )
+
+    # -------------------------------------------------------------------------
+    # Widget usage scanning
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _infer_sv_scope(lines: list[str], target_idx: int) -> str:
+        """Track enclosing module/interface/package/class scope in SystemVerilog."""
+        if not lines or target_idx < 0:
+            return "module"
+        limit = min(target_idx, len(lines) - 1)
+        open_re = re.compile(
+            r"^\s*(?:virtual\s+)?(module|interface|package|class)\s+"
+            r"(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        close_re = re.compile(
+            r"^\s*end(module|interface|package|class)\b"
+        )
+        stack: list[tuple[str, str]] = []
+        for idx in range(limit + 1):
+            line = lines[idx]
+            if idx == limit:
+                if close_re.match(line) and stack:
+                    active = [name for _, name in stack[:-1]]
+                else:
+                    active = [name for _, name in stack]
+                return ".".join(active) if active else "module"
+            m_open = open_re.match(line)
+            if m_open:
+                stack.append((m_open.group(1), m_open.group(2)))
+                continue
+            m_close = close_re.match(line)
+            if m_close and stack:
+                kind = m_close.group(1)
+                for pos in range(len(stack) - 1, -1, -1):
+                    if stack[pos][0] == kind:
+                        del stack[pos:]
+                        break
+        return ".".join(name for _, name in stack) if stack else "module"
+
+    @staticmethod
+    def _extract_sv_declarations(widget_dir: str) -> tuple[set[str], set[str]]:
+        """Collect (package_names, module_and_interface_names) from cg/<dir>/src/*."""
+        packages: set[str] = set()
+        modules: set[str] = set()
+        src_dir = os.path.join(widget_dir, "src")
+        if not os.path.isdir(src_dir):
+            return packages, modules
+
+        sv_files: list[str] = []
+        for ext in ("sv", "svh", "v"):
+            sv_files.extend(_glob.glob(os.path.join(src_dir, "**", f"*.{ext}"), recursive=True))
+
+        pkg_re = re.compile(
+            r"\bpackage\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*;"
+        )
+        mod_re = re.compile(
+            r"\b(?:module|interface)\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
+        )
+        for sf in sv_files:
+            try:
+                with open(sf, encoding="utf-8", errors="replace") as f:
+                    cleaned = _strip_comments(f.read())
+            except OSError:
+                continue
+            for m in pkg_re.finditer(cleaned):
+                packages.add(m.group(1))
+            for m in mod_re.finditer(cleaned):
+                modules.add(m.group(1))
+        return packages, modules
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .sv/.svh/.v files for `include cg/, package imports, and instantiations."""
+        pkg_map: dict[str, tuple[str, str]] = {}
+        mod_map: dict[str, tuple[str, str]] = {}
+
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "systemverilog":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            pkgs, mods = self._extract_sv_declarations(dir_path)
+            for p in pkgs:
+                pkg_map[p] = (wid, dir_name)
+            for mod in mods:
+                mod_map[mod] = (wid, dir_name)
+
+        if not pkg_map and not mod_map and not installed_widgets and not include_uninstalled:
+            return []
+
+        include_re = re.compile(
+            r'^\s*`include\s+"([^"]*cg[/\\]([A-Za-z0-9_.-]+)[^"]*)"'
+        )
+        import_re = re.compile(r"\bimport\s+([^;]+);")
+        pkg_sym_re = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*::\s*(\*|[A-Za-z_][A-Za-z0-9_]*)")
+
+        sv_keywords = frozenset({
+            "if", "else", "for", "while", "case", "casex", "casez", "begin",
+            "end", "input", "output", "inout", "logic", "wire", "reg", "bit",
+            "int", "integer", "parameter", "localparam", "function", "task",
+            "module", "interface", "package", "class", "always", "always_ff",
+            "always_comb", "always_latch", "assign", "return", "assert",
+        })
+
+        inst_re = None
+        if mod_map:
+            alt = "|".join(re.escape(m) for m in sorted(mod_map.keys(), key=len, reverse=True))
+            inst_re = re.compile(
+                rf"(?:^|[;\n])\s*({alt})\s*"
+                r"(?:#\s*\((?:[^()]*|\([^()]*\))*\)\s*)?"
+                r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+            )
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = _strip_comments(raw)
+            lines = cleaned.splitlines()
+
+            # 1. Direct `include "...cg/<dir>..."
+            for idx, line in enumerate(lines):
+                m_inc = include_re.match(line)
+                if not m_inc:
+                    continue
+                resolved = self._resolve_cg_dir(
+                    m_inc.group(2), installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                wid, rdir = resolved
+                scope = self._infer_sv_scope(lines, idx)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, idx + 1, scope, wid, rdir, []
+                ))
+
+            # 2. Package imports: import <pkg>::<sym>;
+            if pkg_map:
+                for m_imp in import_re.finditer(cleaned):
+                    line_no = cleaned[:m_imp.start()].count("\n") + 1
+                    scope = self._infer_sv_scope(lines, line_no - 1)
+                    by_widget: dict[tuple[str, str], set[str]] = {}
+                    for m_ps in pkg_sym_re.finditer(m_imp.group(1)):
+                        pkg_name, sym = m_ps.group(1), m_ps.group(2)
+                        if pkg_name not in pkg_map:
+                            continue
+                        pair = pkg_map[pkg_name]
+                        bucket = by_widget.setdefault(pair, set())
+                        if sym != "*":
+                            bucket.add(sym)
+                    for (wid, rdir), syms in by_widget.items():
+                        refs.append(self._make_usage_ref(
+                            fpath, project_root, line_no, scope, wid, rdir, syms
+                        ))
+
+            # 3. Module / interface instantiations: <mod> [#(...)] <inst> (
+            if inst_re is not None:
+                for m_inst in inst_re.finditer(cleaned):
+                    mod_name = m_inst.group(1)
+                    inst_name = m_inst.group(2)
+                    if inst_name in sv_keywords:
+                        continue
+                    wid, rdir = mod_map[mod_name]
+                    mod_pos = cleaned.find(mod_name, m_inst.start(), m_inst.end())
+                    line_no = cleaned[:mod_pos].count("\n") + 1
+                    scope = self._infer_sv_scope(lines, line_no - 1)
+                    refs.append(self._make_usage_ref(
+                        fpath, project_root, line_no, scope, wid, rdir, [mod_name]
+                    ))
+
+        return refs
 
     # -------------------------------------------------------------------------
     # Misc overrides

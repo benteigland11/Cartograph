@@ -225,6 +225,7 @@ class SpiceEngine(LanguageEngine):
                    "choco install ngspice)"
     }
     supported = True
+    usage_extensions = ("cir", "sp", "sub", "lib", "mod", "inc")
 
     # Contamination is netlist-line oriented - Python handles it; no native
     # scanner. (SPICE has no general-purpose toolchain to host one anyway.)
@@ -536,3 +537,82 @@ class SpiceEngine(LanguageEngine):
     def cleanup(self, path: str) -> None:
         # ngspice -b leaves no artifacts when no rawfile is requested.
         pass
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+
+            subckt_stack: list[str] = []
+            for line_no, raw_line in enumerate(code.splitlines(), 1):
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("*"):
+                    continue
+                cleaned = _strip_spice_inline_comment(stripped)
+                if not cleaned:
+                    continue
+
+                sub_m = _SPICE_SUBCKT_RE.match(cleaned)
+                if sub_m:
+                    subckt_stack.append(sub_m.group(1))
+                    continue
+
+                if _SPICE_ENDS_RE.match(cleaned):
+                    if subckt_stack:
+                        subckt_stack.pop()
+                    continue
+
+                inc_m = _SPICE_INCLUDE_USAGE_RE.match(cleaned)
+                if not inc_m:
+                    continue
+                path_str = (inc_m.group(1) or inc_m.group(2) or inc_m.group(3) or "").strip()
+                cg_m = _SPICE_CG_PATH_RE.search(path_str.replace("\\", "/"))
+                if not cg_m:
+                    continue
+                resolved = self._resolve_cg_dir(
+                    cg_m.group(1), installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                wid, raw_dir = resolved
+                scope = ".".join(subckt_stack) if subckt_stack else "module"
+                refs.append(
+                    self._make_usage_ref(
+                        fpath, project_root, line_no, scope, wid, raw_dir, []
+                    )
+                )
+        return refs
+
+
+_SPICE_SUBCKT_RE = re.compile(r"^\.subckt\s+([A-Za-z0-9_.\-]+)", re.IGNORECASE)
+_SPICE_ENDS_RE = re.compile(r"^\.ends(?:\s|$)", re.IGNORECASE)
+_SPICE_INCLUDE_USAGE_RE = re.compile(
+    r"""^\.(?:include|inc|lib)\s+(?:"([^"]+)"|'([^']+)'|(\S+))""",
+    re.IGNORECASE,
+)
+_SPICE_CG_PATH_RE = re.compile(r"(?:^|[\\/])cg[\\/]([^/\\'\")\s]+)")
+
+
+def _strip_spice_inline_comment(line: str) -> str:
+    """Strip inline `;` comments outside single/double quotes."""
+    quote = ""
+    for idx, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ";":
+            return line[:idx].strip()
+    return line.strip()

@@ -39,6 +39,7 @@ import glob as _glob
 import os
 import re
 import shutil as _shutil
+import xml.etree.ElementTree as _ET
 
 from .base import LanguageEngine, _dep_bare_name
 
@@ -433,6 +434,239 @@ class CSharpEngine(LanguageEngine):
         if res.returncode != 0:
             return self._fail(res.stderr or res.stdout)
         return self._ok()
+
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_csharp_comments(text: str) -> str:
+        """Strip // and /* */ comments from C# source, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            # Verbatim string @"..."
+            if ch == '@' and i + 1 < n and text[i + 1] == '"':
+                out.append('@"')
+                i += 2
+                while i < n:
+                    if text[i] == '"':
+                        if i + 1 < n and text[i + 1] == '"':
+                            out.append('""')
+                            i += 2
+                            continue
+                        out.append('"')
+                        i += 1
+                        break
+                    out.append(text[i])
+                    i += 1
+                continue
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                out.append('  ')
+                i += 2
+                while i < n:
+                    if text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                        out.append('  ')
+                        i += 2
+                        break
+                    out.append('\n' if text[i] == '\n' else ' ')
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @classmethod
+    def _extract_widget_namespaces(cls, widget_dir: str) -> set[str]:
+        """Extract C# namespaces from a widget's .csproj and src/*.cs files."""
+        namespaces: set[str] = set()
+        if not widget_dir or not os.path.isdir(widget_dir):
+            return namespaces
+
+        csproj_files = (
+            _glob.glob(os.path.join(widget_dir, "*.csproj"))
+            + _glob.glob(os.path.join(widget_dir, "src", "*.csproj"))
+        )
+        for cp in csproj_files:
+            try:
+                tree = _ET.parse(cp)
+                for elem in tree.getroot().iter():
+                    tag = elem.tag.split("}", 1)[-1]
+                    if tag in ("RootNamespace", "AssemblyName") and elem.text:
+                        val = elem.text.strip()
+                        if val:
+                            namespaces.add(val)
+            except Exception:
+                continue
+
+        ns_re = re.compile(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)", re.MULTILINE)
+        for cs_file in _glob.glob(os.path.join(widget_dir, "src", "**", "*.cs"), recursive=True):
+            try:
+                with open(cs_file, encoding="utf-8", errors="replace") as f:
+                    cleaned = cls._strip_csharp_comments(f.read())
+                for m in ns_re.finditer(cleaned):
+                    namespaces.add(m.group(1))
+            except OSError:
+                continue
+
+        return namespaces
+
+    def _collect_csharp_namespace_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map C# namespaces to (widget_id, raw_dir)."""
+        ns_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "csharp":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            found = self._extract_widget_namespaces(dir_path)
+            for ns in found:
+                ns_map[ns] = (wid, dir_name)
+
+        # 2. From project *.csproj ProjectReference elements
+        csproj_paths: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(project_root):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in ("cg", "bin", "obj", ".git", "node_modules")
+            ]
+            for fn in filenames:
+                if fn.endswith(".csproj"):
+                    csproj_paths.append(os.path.join(dirpath, fn))
+
+        for cp in csproj_paths:
+            try:
+                tree = _ET.parse(cp)
+            except Exception:
+                continue
+            cp_dir = os.path.dirname(cp)
+            for elem in tree.getroot().iter():
+                tag = elem.tag.split("}", 1)[-1]
+                if tag != "ProjectReference":
+                    continue
+                inc = elem.attrib.get("Include", "").replace("\\", "/")
+                if not inc:
+                    continue
+                m = cg_path_re.search(inc)
+                if not m:
+                    continue
+                raw_dir = m.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                # Extract namespaces from the referenced widget dir if present on disk
+                ref_csproj = os.path.normpath(os.path.join(cp_dir, inc))
+                cand_dirs = [
+                    os.path.join(project_root, "cg", raw_dir),
+                    os.path.dirname(ref_csproj),
+                    os.path.dirname(os.path.dirname(ref_csproj)),
+                ]
+                found: set[str] = set()
+                for cdir in cand_dirs:
+                    if os.path.isdir(cdir) and os.path.basename(cdir) == raw_dir:
+                        found |= self._extract_widget_namespaces(cdir)
+                        break
+                if not found:
+                    stem = os.path.splitext(os.path.basename(inc))[0]
+                    if stem:
+                        found.add(stem)
+                        found.add(f"{_pascal_name(stem)}Widget")
+                for ns in found:
+                    ns_map[ns] = resolved
+
+        return ns_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .cs files for `using` directives referencing widget namespaces."""
+        ns_map = self._collect_csharp_namespace_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not ns_map:
+            return []
+
+        sorted_ns = sorted(ns_map.keys(), key=len, reverse=True)
+        using_re = re.compile(
+            r"^\s*(?:global\s+)?using\s+(static\s+)?"
+            r"(?:([A-Za-z_][A-Za-z0-9_]*)\s*=\s*)?"
+            r"([A-Za-z_][A-Za-z0-9_.]*)\s*;"
+        )
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_csharp_comments(raw)
+            lines = cleaned.splitlines()
+
+            for idx, line in enumerate(lines):
+                m = using_re.match(line)
+                if not m:
+                    continue
+                is_static = bool(m.group(1))
+                alias = m.group(2)
+                target = m.group(3)
+
+                matched_ns = None
+                for ns in sorted_ns:
+                    if target == ns or target.startswith(ns + "."):
+                        matched_ns = ns
+                        break
+                if matched_ns is None:
+                    continue
+
+                wid, rdir = ns_map[matched_ns]
+                symbols: list[str] = []
+                if target != matched_ns and (is_static or alias):
+                    leaf = target.rsplit(".", 1)[-1]
+                    if leaf:
+                        symbols = [leaf]
+
+                line_no = idx + 1
+                scope = self._infer_brace_scope(lines, idx)
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, symbols
+                ))
+
+        return refs
 
     # ---- cleanup -----------------------------------------------------------
 

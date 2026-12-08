@@ -1,5 +1,6 @@
 """PHP language engine - uses Composer + PHPUnit + Xdebug/PCOV."""
 
+import bisect
 import glob
 import json
 import os
@@ -652,3 +653,300 @@ class PhpEngine(LanguageEngine):
         if errors:
             return self._fail("\n".join(errors))
         return self._ok()
+
+    # -- Widget usage scanning ------------------------------------------------
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        ns_map = _build_php_namespace_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        refs: list[dict] = []
+
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+
+            stripped, str_starts, str_ends = _strip_php_comments_with_strings(code)
+            orig_lines = code.splitlines()
+            matches: list[tuple[int, str, str, list[str]]] = []
+
+            for m in _PHP_REQUIRE_RE.finditer(stripped):
+                if _php_pos_in_spans(m.start(), str_starts, str_ends):
+                    continue
+                path_m = _PHP_CG_PATH_RE.search(m.group(1).replace("\\", "/"))
+                if not path_m:
+                    continue
+                resolved = self._resolve_cg_dir(
+                    path_m.group(1), installed_widgets, include_uninstalled
+                )
+                if resolved:
+                    wid, raw_dir = resolved
+                    matches.append((m.start(), wid, raw_dir, []))
+
+            if ns_map:
+                ns_prefixes = sorted(ns_map.keys(), key=len, reverse=True)
+                for m in _PHP_USE_RE.finditer(stripped):
+                    if _php_pos_in_spans(m.start(), str_starts, str_ends):
+                        continue
+                    clause = m.group(1).strip()
+                    # Handle group use: Prefix\{A, B as C}
+                    group_m = re.match(
+                        r"^\\?([A-Za-z_][A-Za-z0-9_\\]*)\\\{([^}]+)\}$", clause
+                    )
+                    if group_m:
+                        base_ns = group_m.group(1).strip("\\")
+                        items = [
+                            re.split(r"\s+as\s+", item.strip(), flags=re.IGNORECASE)[0].strip("\\")
+                            for item in group_m.group(2).split(",")
+                            if item.strip()
+                        ]
+                        matched = _match_php_namespace(base_ns, ns_prefixes, ns_map)
+                        if matched:
+                            wid, raw_dir, prefix = matched
+                            extra = base_ns[len(prefix):].strip("\\")
+                            syms = [
+                                f"{extra}\\{it}".strip("\\") if extra else it
+                                for it in items
+                                if it
+                            ]
+                            matches.append((m.start(), wid, raw_dir, syms))
+                        else:
+                            for it in items:
+                                full_ns = f"{base_ns}\\{it}".strip("\\")
+                                matched = _match_php_namespace(full_ns, ns_prefixes, ns_map)
+                                if matched:
+                                    wid, raw_dir, prefix = matched
+                                    rem = full_ns[len(prefix):].strip("\\")
+                                    syms = [rem] if rem else []
+                                    matches.append((m.start(), wid, raw_dir, syms))
+                        continue
+
+                    for item in clause.split(","):
+                        target = re.split(
+                            r"\s+as\s+", item.strip(), flags=re.IGNORECASE
+                        )[0].strip().lstrip("\\")
+                        if not target:
+                            continue
+                        matched = _match_php_namespace(target, ns_prefixes, ns_map)
+                        if matched:
+                            wid, raw_dir, prefix = matched
+                            rem = target[len(prefix):].strip("\\")
+                            syms = [rem] if rem else []
+                            matches.append((m.start(), wid, raw_dir, syms))
+
+            matches.sort(key=lambda item: item[0])
+            for pos, wid, raw_dir, syms in matches:
+                line_no = stripped[:pos].count("\n") + 1
+                scope = self._infer_brace_scope(orig_lines, line_no - 1)
+                refs.append(
+                    self._make_usage_ref(
+                        fpath, project_root, line_no, scope, wid, raw_dir, syms
+                    )
+                )
+
+        return refs
+
+
+_PHP_CG_PATH_RE = re.compile(r"(?:^|[\\/])cg[\\/]([^/\\'\")\s]+)")
+_PHP_REQUIRE_RE = re.compile(
+    r"""\b(?:require|include)(?:_once)?\b[^;]*?["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_PHP_USE_RE = re.compile(
+    r"""\buse\s+(?:function\s+|const\s+)?([^;]+?)\s*;""",
+    re.IGNORECASE,
+)
+_PHP_NAMESPACE_DECL_RE = re.compile(
+    r"""^\s*namespace\s+([A-Za-z_][A-Za-z0-9_\\]*)\s*[;{]""",
+    re.MULTILINE,
+)
+
+
+def _php_pos_in_spans(pos: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _strip_php_comments_with_strings(code: str) -> tuple[str, list[int], list[int]]:
+    """Strip //, #, and /* */ comments preserving newlines; track string spans."""
+    out: list[str] = []
+    str_starts: list[int] = []
+    str_ends: list[int] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        nxt = code[i + 1] if i + 1 < n else ""
+        if ch in ("'", '"'):
+            quote = ch
+            start = i
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = code[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(code[i + 1])
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            str_starts.append(start)
+            str_ends.append(i)
+            continue
+        if ch == "#" or (ch == "/" and nxt == "/"):
+            while i < n and code[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            out.append(" ")
+            out.append(" ")
+            i += 2
+            while i < n:
+                if code[i] == "*" and i + 1 < n and code[i + 1] == "/":
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    break
+                out.append("\n" if code[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out), str_starts, str_ends
+
+
+def _match_php_namespace(
+    target: str,
+    ns_prefixes: list[str],
+    ns_map: dict[str, tuple[str, str]],
+) -> tuple[str, str, str] | None:
+    for prefix in ns_prefixes:
+        if target == prefix or target.startswith(prefix + "\\"):
+            wid, raw_dir = ns_map[prefix]
+            return (wid, raw_dir, prefix)
+    return None
+
+
+def _collect_widget_php_namespaces(widget_dir: str) -> list[str]:
+    """Read PSR-4 namespaces from a widget's composer.json and src/*.php files."""
+    namespaces: list[str] = []
+    cjson = os.path.join(widget_dir, "composer.json")
+    if os.path.isfile(cjson):
+        try:
+            with open(cjson, encoding="utf-8") as f:
+                data = json.load(f)
+            psr4 = (data.get("autoload") or {}).get("psr-4") or {}
+            if isinstance(psr4, dict):
+                for ns in psr4:
+                    cleaned = str(ns).strip("\\")
+                    if cleaned:
+                        namespaces.append(cleaned)
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+
+    src_dir = os.path.join(widget_dir, "src")
+    if os.path.isdir(src_dir):
+        for fpath in glob.glob(os.path.join(src_dir, "**", "*.php"), recursive=True):
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            for m in _PHP_NAMESPACE_DECL_RE.finditer(content):
+                ns = m.group(1).strip("\\")
+                if ns:
+                    namespaces.append(ns)
+    return namespaces
+
+
+def _build_php_namespace_map(
+    project_root: str,
+    installed_widgets: dict[str, dict] | None,
+    include_uninstalled: bool,
+) -> dict[str, tuple[str, str]]:
+    """Map PHP namespace prefixes -> (widget_id, raw_dir)."""
+    ns_map: dict[str, tuple[str, str]] = {}
+
+    if installed_widgets:
+        for wid, info in installed_widgets.items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("language") not in (None, "", "php"):
+                continue
+            dir_path = info.get("dir_path", "")
+            dir_name = info.get("dir_name", "") or wid
+            canonical = info.get("widget_id") or wid
+            if dir_path and os.path.isdir(dir_path):
+                for ns in _collect_widget_php_namespaces(dir_path):
+                    ns_map.setdefault(ns, (canonical, dir_name))
+
+    if project_root:
+        cjson = os.path.join(project_root, "composer.json")
+        if os.path.isfile(cjson):
+            try:
+                with open(cjson, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            if isinstance(data, dict):
+                for section in ("autoload", "autoload-dev"):
+                    psr4 = (data.get(section) or {}).get("psr-4") or {}
+                    if not isinstance(psr4, dict):
+                        continue
+                    for ns, paths in psr4.items():
+                        path_list = [paths] if isinstance(paths, str) else (
+                            paths if isinstance(paths, list) else []
+                        )
+                        for p in path_list:
+                            if not isinstance(p, str):
+                                continue
+                            m = _PHP_CG_PATH_RE.search(p.replace("\\", "/"))
+                            if not m:
+                                continue
+                            resolved = LanguageEngine._resolve_cg_dir(
+                                m.group(1), installed_widgets, include_uninstalled
+                            )
+                            if resolved:
+                                cleaned_ns = str(ns).strip("\\")
+                                if cleaned_ns:
+                                    ns_map[cleaned_ns] = resolved
+
+                repos = data.get("repositories") or []
+                if isinstance(repos, dict):
+                    repos = list(repos.values())
+                if isinstance(repos, list):
+                    for repo in repos:
+                        if not isinstance(repo, dict):
+                            continue
+                        if repo.get("type") != "path":
+                            continue
+                        url = str(repo.get("url") or "").replace("\\", "/")
+                        m = _PHP_CG_PATH_RE.search(url)
+                        if not m:
+                            continue
+                        raw_dir = m.group(1)
+                        resolved = LanguageEngine._resolve_cg_dir(
+                            raw_dir, installed_widgets, include_uninstalled
+                        )
+                        if not resolved:
+                            continue
+                        repo_dir = os.path.join(project_root, url)
+                        if os.path.isdir(repo_dir):
+                            for ns in _collect_widget_php_namespaces(repo_dir):
+                                ns_map.setdefault(ns, resolved)
+
+    return ns_map

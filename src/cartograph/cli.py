@@ -1083,6 +1083,24 @@ def cmd_blueprint_remove_dep(args):
     out(result)
 
 
+def cmd_blueprint_candidates(args):
+    from .blueprint_candidates import format_candidates_table
+
+    target_abs = os.path.abspath(args.target)
+    result = _carto().blueprint_candidates(
+        target_dir=target_abs,
+        language=args.language,
+        min_widgets=args.min_widgets,
+        limit=args.limit,
+    )
+    if result.get("status") == "error" or "error" in result:
+        err(result)
+    if getattr(args, "json", False):
+        out(result)
+    else:
+        print(format_candidates_table(result))
+
+
 def cmd_rename(args):
     ref = _resolve_module_ref(args.widget_id, path=".", lib=False)
     if ref.is_cloud:
@@ -1623,6 +1641,9 @@ def cmd_status(args):
         "widgets": page_items,
         "blueprints": bp_block.get("blueprints", []),
         "orphan_leaves": bp_block.get("orphans", []),
+        "orphan_leaves_used_by_glue": bp_block.get("orphan_leaves_used_by_glue", []),
+        "orphan_leaves_unused": bp_block.get("orphan_leaves_unused", []),
+        "unused_widgets": bp_block.get("unused_widgets", []),
     }
     if not args.all_widgets:
         payload["note"] = (
@@ -4381,6 +4402,25 @@ def _build_cli() -> AgentCLI:
                 {"name": "--no-validate", "action": "store_true", "default": False,
                  "dest": "no_validate",
                  "help": "Accepted for compatibility. Skipping validation is now the default."},
+            ],
+        },
+        {
+            "name": "blueprint candidates",
+            "help": "Detect widget combinations frequently co-used in project glue code",
+            "handler": cmd_blueprint_candidates,
+            "args": [
+                {"name": "--target", "default": ".",
+                 "help": "Project root to scan (default: .)"},
+                {"name": "--language", "default": None,
+                 "choices": supported_languages(),
+                 "help": "Filter candidates to a single language"},
+                {"name": "--min-widgets", "type": int, "default": 2,
+                 "dest": "min_widgets",
+                 "help": "Minimum number of co-used widgets per candidate (default: 2)"},
+                {"name": "--limit", "type": int, "default": 10,
+                 "help": "Maximum number of candidates to return (default: 10)"},
+                {"name": "--json", "action": "store_true", "default": False,
+                 "help": "Output machine-readable JSON"},
             ],
         },
     ])

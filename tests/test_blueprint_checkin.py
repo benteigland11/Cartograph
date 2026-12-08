@@ -258,4 +258,39 @@ def test_version_conflict(carto, project, tmp_path):
 
     res = carto.checkin_blueprint(path=bp, reason="x")
     assert res["status"] == "error"
-    assert "conflict" in res["message"].lower()
+    msg = res["message"]
+    assert "You attempted to check in blueprint" in msg
+    assert "v0.0.5" in msg
+    assert "library is ahead at v" in msg
+    assert "DO NOT overwrite your current blueprint version" in msg
+
+
+@pytest.mark.slow
+def test_preapplied_bump_matches_widget_rules(carto, project, tmp_path):
+    """Local ahead of library by exactly the requested bump is accepted
+    without a double-bump; any other ahead version names the right --bump."""
+    _write_widget(str(project), "backend-greet-python", version="1.0.0",
+                  src="def greet(name):\n    return f'hello, {name}'\n")
+    bp = _write_blueprint(str(project), deps=[
+        {"id": "backend-greet-python", "version": "1.0.0"},
+    ])
+    first = carto.checkin_blueprint(path=bp, reason="initial")
+    assert first["status"] == "success", first
+    base = first["version"]
+    major, minor, patch = (int(x) for x in base.split("."))
+
+    bp_manifest = os.path.join(bp, "blueprint.json")
+    with open(bp_manifest) as f:
+        local = json.load(f)
+    local["version"] = f"{major + 1}.0.0"
+    local["description"] = local.get("description", "") + " (edited)"
+    with open(bp_manifest, "w") as f:
+        json.dump(local, f)
+
+    res = carto.checkin_blueprint(path=bp, reason="x", version_bump="patch")
+    assert res["status"] == "error"
+    assert "--bump major" in res["message"]
+
+    res = carto.checkin_blueprint(path=bp, reason="x", version_bump="major")
+    assert res["status"] == "success", res
+    assert res["version"] == f"{major + 1}.0.0"

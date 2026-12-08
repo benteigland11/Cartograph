@@ -52,6 +52,7 @@ import json as _json
 import os
 import re as _re
 import shutil as _shutil
+import tomllib as _tomllib
 
 from .base import LanguageEngine
 
@@ -600,6 +601,222 @@ class LeanEngine(LanguageEngine):
         result = self.run_example(sandbox)
         return {"passed": bool(result.get("passed", False)),
                 "error": result.get("error", "") or ""}
+
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_lean_comments(text: str) -> str:
+        """Strip -- line comments and /- ... -/ nested block comments, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == '\\' and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+                continue
+            if ch == '-' and i + 1 < n and text[i + 1] == '-':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '-':
+                depth = 1
+                out.append('  ')
+                i += 2
+                while i < n and depth > 0:
+                    if text[i] == '/' and i + 1 < n and text[i + 1] == '-':
+                        depth += 1
+                        out.append('  ')
+                        i += 2
+                    elif text[i] == '-' and i + 1 < n and text[i + 1] == '/':
+                        depth -= 1
+                        out.append('  ')
+                        i += 2
+                    else:
+                        out.append('\n' if text[i] == '\n' else ' ')
+                        i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _extract_lean_libs(widget_dir: str) -> set[str]:
+        """Extract Lean library/module root names from a widget's lakefile.toml and src/."""
+        libs: set[str] = set()
+        if not widget_dir or not os.path.isdir(widget_dir):
+            return libs
+
+        lakefile = os.path.join(widget_dir, "lakefile.toml")
+        if os.path.isfile(lakefile):
+            try:
+                with open(lakefile, "rb") as f:
+                    data = _tomllib.load(f)
+                pkg_name = data.get("name")
+                if isinstance(pkg_name, str) and pkg_name:
+                    libs.add(pkg_name)
+                for lib in data.get("lean_lib") or []:
+                    if not isinstance(lib, dict):
+                        continue
+                    lname = lib.get("name")
+                    if isinstance(lname, str) and lname:
+                        libs.add(lname)
+                    for root in lib.get("roots") or []:
+                        if isinstance(root, str) and root:
+                            libs.add(root)
+            except Exception:
+                pass
+
+        src_dir = os.path.join(widget_dir, "src")
+        if os.path.isdir(src_dir):
+            for lf in _glob.glob(os.path.join(src_dir, "*.lean")):
+                stem = os.path.splitext(os.path.basename(lf))[0]
+                if stem:
+                    libs.add(stem)
+
+        return libs
+
+    def _collect_lean_lib_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Lean root library names to (widget_id, raw_dir)."""
+        lib_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = _re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets' lakefile.toml and src/*.lean
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "lean":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            for lib in self._extract_lean_libs(dir_path):
+                lib_map[lib] = (wid, dir_name)
+
+        # 2. From project lakefile.toml [[require]] entries
+        lake_toml = os.path.join(project_root, "lakefile.toml")
+        if os.path.isfile(lake_toml):
+            try:
+                with open(lake_toml, "rb") as f:
+                    data = _tomllib.load(f)
+            except Exception:
+                data = {}
+            for req in data.get("require") or []:
+                if not isinstance(req, dict):
+                    continue
+                req_path = req.get("path")
+                if not isinstance(req_path, str):
+                    continue
+                m = cg_path_re.search(req_path.replace("\\", "/"))
+                if not m:
+                    continue
+                raw_dir = m.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                req_name = req.get("name")
+                if isinstance(req_name, str) and req_name:
+                    lib_map[req_name] = resolved
+                for lib in self._extract_lean_libs(os.path.join(project_root, "cg", raw_dir)):
+                    lib_map[lib] = resolved
+
+        # 3. From project lakefile.lean `require <name> from "...cg/<dir>..."`
+        lake_lean = os.path.join(project_root, "lakefile.lean")
+        if os.path.isfile(lake_lean):
+            try:
+                with open(lake_lean, encoding="utf-8", errors="replace") as f:
+                    cleaned = self._strip_lean_comments(f.read())
+            except OSError:
+                cleaned = ""
+            req_re = _re.compile(
+                r'\brequire\s+(?:«([^»]+)»|([A-Za-z_][A-Za-z0-9_]*))\s+from\s+"([^"]+)"'
+            )
+            for m in req_re.finditer(cleaned):
+                req_name = m.group(1) or m.group(2)
+                req_path = m.group(3).replace("\\", "/")
+                m_cg = cg_path_re.search(req_path)
+                if not m_cg:
+                    continue
+                raw_dir = m_cg.group(1)
+                resolved = self._resolve_cg_dir(
+                    raw_dir, installed_widgets, include_uninstalled
+                )
+                if not resolved:
+                    continue
+                if req_name:
+                    lib_map[req_name] = resolved
+                for lib in self._extract_lean_libs(os.path.join(project_root, "cg", raw_dir)):
+                    lib_map[lib] = resolved
+
+        return lib_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .lean files for `import <Lib>[.<Sub>]` referencing widgets."""
+        lib_map = self._collect_lean_lib_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not lib_map:
+            return []
+
+        sorted_libs = sorted(lib_map.keys(), key=len, reverse=True)
+        imp_re = _re.compile(
+            r"^\s*(?:public\s+|private\s+)?import\s+([A-Za-z_][A-Za-z0-9_.]*)"
+        )
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_lean_comments(raw)
+            lines = cleaned.splitlines()
+
+            for idx, line in enumerate(lines):
+                m = imp_re.match(line)
+                if not m:
+                    continue
+                mod_path = m.group(1)
+                matched_lib = None
+                for lib in sorted_libs:
+                    if mod_path == lib or mod_path.startswith(lib + "."):
+                        matched_lib = lib
+                        break
+                if matched_lib is None:
+                    continue
+
+                wid, rdir = lib_map[matched_lib]
+                tail = mod_path[len(matched_lib):].lstrip(".")
+                symbols = [tail] if tail else []
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, idx + 1, "module", wid, rdir, symbols
+                ))
+
+        return refs
 
     # ---- cleanup -----------------------------------------------------------
 

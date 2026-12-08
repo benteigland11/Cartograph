@@ -9,13 +9,19 @@ jobs:
     runs-on: ubuntu-latest
     needs: []
 
-    # Wait for PyPI to have the package available
+    # Wait for PyPI to have the package available, then verify wheel install,
+    # engine registration, and scaffolding across all supported languages.
+    # Engine scaffold() implementations are pure Python file generation and do
+    # not invoke external language toolchains; full toolchain validation runs
+    # on the exact same commit in test.yml before publish.
     steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Install from PyPI (with retry)
         run: |
@@ -60,20 +66,16 @@ jobs:
       - name: cartograph setup
         run: cartograph setup
 
-      - name: cartograph create
+      - name: cartograph create (python)
         run: cartograph create backend-ci-test-python --language python --domain backend --name "CI Test"
 
-      - name: Verify widget structure
+      - name: Verify python widget structure
         run: |
-          # Find the created widget dir dynamically instead of hardcoding
           WIDGET_DIR=$(find cg -maxdepth 2 -name "widget.json" -printf "%h" -quit)
           echo "Widget created at: $WIDGET_DIR"
           test -f "$WIDGET_DIR/widget.json"
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
-
-      - name: Install Angular CLI
-        run: npm install -g @angular/cli
 
       - name: cartograph create (angular)
         run: cartograph create frontend-ci-test-angular --language angular --domain frontend --name "CI Angular Test"
@@ -89,13 +91,6 @@ jobs:
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
 
-      - name: Install PHP and Composer
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.2'
-          extensions: pcov
-          tools: composer
-
       - name: cartograph create (php)
         run: cartograph create backend-ci-test-php --language php --domain backend --name "CI PHP Test"
 
@@ -107,12 +102,6 @@ jobs:
           test -f "$WIDGET_DIR/phpunit.xml"
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
-
-      - name: Install Terraform
-        uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: '1.9.0'
-          terraform_wrapper: false
 
       - name: cartograph create (terraform)
         run: cartograph create devops-ci-test-terraform --language terraform --domain devops --name "CI Terraform Test"
@@ -129,11 +118,6 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      - name: Install Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: 'stable'
-
       - name: cartograph create (go)
         run: cartograph create universal-ci-test-go --language go --domain universal --name "CI Go Test"
 
@@ -145,14 +129,6 @@ jobs:
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Add llvm-tools-preview component
-        run: rustup component add llvm-tools-preview
 
       - name: cartograph create (rust)
         run: cartograph create universal-ci-test-rust --language rust --domain universal --name "CI Rust Test"
@@ -166,12 +142,6 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      - name: Install Godot
-        uses: chickensoft-games/setup-godot@v2
-        with:
-          version: 4.5.0
-          use-dotnet: false
-
       - name: cartograph create (gdscript)
         run: cartograph create gamedev-ci-test-gdscript --language gdscript --domain gamedev --name "CI GDScript Test"
 
@@ -183,17 +153,6 @@ jobs:
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
-
-      - name: Install JDK
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Install Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.14'
 
       - name: cartograph create (java)
         run: cartograph create universal-ci-test-java --language java --domain universal --name "CI Java Test"
@@ -209,13 +168,6 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      - name: Install Lean
-        run: |
-          curl -sSf https://elan.lean-lang.org/elan-init.sh -o elan-init.sh
-          sh elan-init.sh -y --default-toolchain stable || (sleep 15 && sh elan-init.sh -y --default-toolchain stable)
-          rm elan-init.sh
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-
       - name: cartograph create (lean)
         run: cartograph create formal-ci-test-lean --language lean --domain formal --name "CI Lean Test"
 
@@ -227,11 +179,6 @@ jobs:
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
-
-      - name: Install .NET SDK
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
 
       - name: cartograph create (csharp)
         run: cartograph create universal-ci-test-csharp --language csharp --domain universal --name "CI CSharp Test"
@@ -248,13 +195,6 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      - name: Install Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.47.1'
-          channel: stable
-          cache: true
-
       - name: cartograph create (flutter)
         run: cartograph create frontend-ci-test-flutter --language flutter --domain frontend --name "CI Flutter Test"
 
@@ -268,18 +208,6 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      # Official build from the Blender mirrors (download.blender.org sits behind
-      # a bot check); X/GL client libs are needed even headless.
-      - name: Install Blender
-        run: |
-          sudo apt-get update -q && sudo apt-get install -y -q libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6
-          f=blender-5.2.2-linux-x64.tar.xz
-          for m in https://mirrors.ocf.berkeley.edu/blender/release https://ftp.halifax.rwth-aachen.de/blender/release; do
-            curl -sSfL --retry 2 -o "$RUNNER_TEMP/$f" "$m/Blender5.2/$f" && break
-          done
-          mkdir -p "$RUNNER_TEMP/blender" && tar -xf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP/blender" --strip-components=1
-          echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
-
       - name: cartograph create (blender)
         run: cartograph create modeling-ci-test-blender --language blender --domain modeling --name "CI Blender Test"
 
@@ -292,13 +220,6 @@ jobs:
           test -f "$WIDGET_DIR/src/__init__.py"
           test -f "$WIDGET_DIR/tests/conftest.py"
           test -d "$WIDGET_DIR/examples"
-
-      # KiCad 10 from the official PPA, without the multi-GB libraries.
-      - name: Install KiCad
-        run: |
-          sudo add-apt-repository -y ppa:kicad/kicad-10.0-releases
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends kicad
 
       - name: cartograph create (kicad)
         run: cartograph create modeling-ci-test-kicad --language kicad --domain modeling --name "CI KiCad Test"

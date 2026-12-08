@@ -5,7 +5,7 @@ Pipeline order: contamination -> validate -> checkin
 
 Checks for project-specific contamination that would make a widget or
 blueprint non-portable. Widgets and blueprints have different contamination
-rules — see scan_blueprint_contamination() below for the blueprint contract.
+rules - see scan_blueprint_contamination() below for the blueprint contract.
 
 Returns {"blocks": [...], "warnings": [...]}.
   - Blocks are hard failures (absolute paths, credentials, unlisted imports
@@ -75,12 +75,38 @@ def _scan_widget_contamination(path: str) -> dict:
 
 # --- Blueprint contamination ------------------------------------------------
 
-# Match `from cg.<dir>...` and `import cg.<dir>...` (Python).
-# Captures the immediate cg child directory so we can check it against the
-# declared dependency set.
-_PY_CG_FROM_RE = re.compile(r"^\s*from\s+cg\.([A-Za-z0-9_]+)")
-_PY_CG_IMPORT_RE = re.compile(r"^\s*import\s+cg\.([A-Za-z0-9_]+)")
-_PY_CG_BARE_IMPORT_RE = re.compile(r"^\s*import\s+cg(\s|$|,)")
+
+def _discover_blueprint_context_widgets(bp_path: str) -> dict[str, dict]:
+    """Discover installed widgets visible to a blueprint.
+
+    Merges widgets from the parent project's `cg/` (when the blueprint lives
+    under `<project>/cg/<bp>/`) with `bp_path/cg/` (when sandboxed during
+    validation), so manifest-indirected languages can resolve crate/package
+    names both pre-sandbox and in-sandbox.
+    """
+    from .widget_usage import discover_installed_widgets
+
+    abs_path = os.path.abspath(bp_path)
+    merged: dict[str, dict] = {}
+
+    parent_dir = os.path.dirname(abs_path)
+    if os.path.basename(parent_dir) == "cg":
+        project_root = os.path.dirname(parent_dir)
+        merged.update(discover_installed_widgets(project_root, include_blueprints=False))
+
+    merged.update(discover_installed_widgets(abs_path, include_blueprints=False))
+    return merged
+
+
+def _filter_engine_files(files: list[str], engine) -> list[str]:
+    """Filter collected files to extensions handled by the language engine."""
+    exts = {e.lstrip(".").lower() for e in engine.source_extensions() if e}
+    if not exts:
+        return files
+    return [
+        f for f in files
+        if os.path.splitext(f)[1].lstrip(".").lower() in exts
+    ]
 
 
 def scan_blueprint_contamination(path: str) -> dict:
@@ -88,10 +114,10 @@ def scan_blueprint_contamination(path: str) -> dict:
 
     Three rules layered on top of the generic widget-style checks:
 
-      1. src/ may import `cg.<dep_id_dir>` IF and only if the leading dir
-         corresponds to a widget declared in `dependencies`.
-      2. tests/ MUST NOT import from cg.* at all. Tests consume only src/.
-      3. examples/ MUST NOT import from cg.* at all. Examples consume only
+      1. src/ may import a widget IF and only if it corresponds to a widget
+         declared in `dependencies`.
+      2. tests/ MUST NOT import any cg/ widget at all. Tests consume only src/.
+      3. examples/ MUST NOT import any cg/ widget at all. Examples consume only
          src/.
 
     The blueprint's own dep widgets are pinned and installed in the
@@ -100,11 +126,12 @@ def scan_blueprint_contamination(path: str) -> dict:
 
     Generic widget-style checks (absolute paths, credentials, hardcoded
     IPs) still apply, but the unlisted-imports check is intentionally
-    skipped — a blueprint's src/ legitimately imports `cg`, and its
+    skipped - a blueprint's src/ legitimately imports `cg`, and its
     declared deps are in blueprint.json, not requirements files.
     """
     from .manifest import load_manifest, ManifestError
-    from .engine import python_dir_name
+    from .engine import normalize_widget_id, python_dir_name
+    from .languages import get_engine
 
     try:
         manifest = load_manifest(path)
@@ -114,48 +141,91 @@ def scan_blueprint_contamination(path: str) -> dict:
     blocks: list[str] = []
     warnings: list[str] = []
 
+    abs_path = os.path.abspath(path)
+    declared_dep_ids = {
+        normalize_widget_id(dep["id"]) for dep in manifest.dependencies
+    }
     allowed_dep_dirs = {
         python_dir_name(dep["id"]) for dep in manifest.dependencies
     }
-    declared_dep_ids = {dep["id"] for dep in manifest.dependencies}
+
+    engine = get_engine(manifest.language)
+    if engine is None:
+        from .languages.base import LanguageEngine
+        engine = LanguageEngine()
+
+    installed_widgets = _discover_blueprint_context_widgets(abs_path)
 
     # Walk src/ (allowed cg imports of declared deps), then tests/ + examples/
     # (no cg imports at all).
-    src_files = _collect_files(os.path.join(path, "src"))
-    test_files = _collect_files(os.path.join(path, "tests"))
-    example_files = _collect_files(os.path.join(path, "examples"))
+    src_files = _collect_files(os.path.join(abs_path, "src"))
+    test_files = _collect_files(os.path.join(abs_path, "tests"))
+    example_files = _collect_files(os.path.join(abs_path, "examples"))
 
-    for fpath in src_files:
-        rel = os.path.relpath(fpath, path)
-        for line_no, line, imported_dir in _iter_cg_imports(fpath):
-            if imported_dir is None:
-                # `import cg` (no submodule) — can't enforce per-dep, block.
-                blocks.append(
-                    f"Bare `import cg` in {rel}:{line_no} — import the specific "
-                    "dep widget module, e.g. `from cg.<dep_id> import ...`"
-                )
-                continue
-            if imported_dir not in allowed_dep_dirs:
-                blocks.append(
-                    f"src/{rel.split(os.sep, 1)[-1]}:{line_no} imports cg.{imported_dir} "
-                    f"which is not a declared dependency. Add it via "
-                    f"`cartograph blueprint add-dep <widget_id>` first. "
-                    f"Currently declared: {sorted(declared_dep_ids) or '(none)'}"
-                )
+    src_lang_files = _filter_engine_files(src_files, engine)
+    test_lang_files = _filter_engine_files(test_files, engine)
+    example_lang_files = _filter_engine_files(example_files, engine)
 
-    for fpath in test_files + example_files:
-        rel = os.path.relpath(fpath, path)
-        for line_no, line, imported_dir in _iter_cg_imports(fpath):
-            target = f"cg.{imported_dir}" if imported_dir else "cg"
-            kind = "tests" if fpath in test_files else "examples"
+    src_refs = engine.scan_widget_usage(
+        src_lang_files,
+        project_root=abs_path,
+        installed_widgets=installed_widgets,
+        include_uninstalled=True,
+    )
+    for ref in src_refs:
+        rel = ref["file"]
+        line_no = ref["line"]
+        wid = ref.get("widget_id")
+        raw_dir = ref.get("raw_dir")
+        if wid is None and raw_dir is None:
+            # Bare `import cg` (no submodule) - cannot enforce per-dep, block.
+            blocks.append(
+                f"Bare `import cg` in {rel}:{line_no} - import the specific "
+                "dep widget module, e.g. `from cg.<dep_id> import ...`"
+            )
+            continue
+        is_declared = (
+            (wid is not None and normalize_widget_id(wid) in declared_dep_ids)
+            or (
+                raw_dir is not None
+                and (
+                    raw_dir in allowed_dep_dirs
+                    or normalize_widget_id(raw_dir) in declared_dep_ids
+                )
+            )
+        )
+        if not is_declared:
+            display = raw_dir or wid
+            blocks.append(
+                f"{rel}:{line_no} imports cg.{display} "
+                f"which is not a declared dependency. Add it via "
+                f"`cartograph blueprint add-dep <widget_id>` first. "
+                f"Currently declared: {sorted(declared_dep_ids) or '(none)'}"
+            )
+
+    for kind, kind_files in (("tests", test_lang_files), ("examples", example_lang_files)):
+        if not kind_files:
+            continue
+        kind_refs = engine.scan_widget_usage(
+            kind_files,
+            project_root=abs_path,
+            installed_widgets=installed_widgets,
+            include_uninstalled=True,
+        )
+        for ref in kind_refs:
+            rel = ref["file"]
+            line_no = ref["line"]
+            wid = ref.get("widget_id")
+            raw_dir = ref.get("raw_dir")
+            target = f"cg.{raw_dir}" if raw_dir else (f"cg.{wid}" if wid else "cg")
             blocks.append(
                 f"{kind}/ may not import from cg/. {rel}:{line_no} imports "
                 f"{target}. Tests and examples must consume only what src/ "
-                f"exposes — that's the sealed API surface."
+                f"exposes - that's the sealed API surface."
             )
 
     # Generic safety checks (absolute paths, credentials, IPs) on all files.
-    blocks.extend(_generic_blocks(src_files + test_files + example_files, path))
+    blocks.extend(_generic_blocks(src_files + test_files + example_files, abs_path))
 
     return {"blocks": blocks, "warnings": warnings}
 
@@ -176,35 +246,10 @@ def _collect_files(root: str) -> list[str]:
     return out
 
 
-def _iter_cg_imports(fpath: str):
-    """Yield (line_no, line_text, imported_cg_subdir_or_None) for cg imports.
-
-    Regex-based on purpose: works across Python source and is harmless on
-    non-Python files (no false positives because the patterns require the
-    exact `import`/`from` syntax). When v0.7 expands beyond Python this
-    will be split per language engine.
-    """
-    try:
-        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-            for line_no, raw in enumerate(f, 1):
-                line = raw.rstrip("\n")
-                stripped = line.lstrip()
-                if stripped.startswith("#"):
-                    continue
-                m = _PY_CG_FROM_RE.match(line) or _PY_CG_IMPORT_RE.match(line)
-                if m:
-                    yield line_no, line, m.group(1)
-                    continue
-                if _PY_CG_BARE_IMPORT_RE.match(line):
-                    yield line_no, line, None
-    except OSError:
-        return
-
-
 def _generic_blocks(files: list[str], root: str) -> list[str]:
     """Hard-fail checks reused from the widget contamination contract.
 
-    Trimmed copy of the regex-only checks in languages.base — credentials
+    Trimmed copy of the regex-only checks in languages.base - credentials
     and absolute paths. The full unlisted-imports / hardcoded-values
     checks live in the language engines and are skipped for blueprints
     (they're noisy when src/ legitimately imports `cg`).

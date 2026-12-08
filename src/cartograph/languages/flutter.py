@@ -415,6 +415,239 @@ class FlutterEngine(LanguageEngine):
         entries = {name: p for name, p in entries.items() if p != target}
         self._write_composed_block(blueprint_dir, entries)
 
+    # ---- widget usage scanning ---------------------------------------------
+
+    @staticmethod
+    def _strip_dart_comments(text: str) -> str:
+        """Strip // and /* */ comments from Dart source, preserving newlines."""
+        out: list[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch in ('"', "'"):
+                # Handle triple-quoted or single-quoted strings
+                quote = ch * 3 if text[i:i + 3] == ch * 3 else ch
+                out.append(quote)
+                i += len(quote)
+                while i < n:
+                    if len(quote) == 3:
+                        if text[i:i + 3] == quote:
+                            out.append(quote)
+                            i += 3
+                            break
+                        out.append(text[i])
+                        i += 1
+                    else:
+                        c = text[i]
+                        out.append(c)
+                        i += 1
+                        if c == '\\' and i < n:
+                            out.append(text[i])
+                            i += 1
+                        elif c == quote:
+                            break
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                while i < n and text[i] != '\n':
+                    out.append(' ')
+                    i += 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                out.append('  ')
+                i += 2
+                while i < n:
+                    if text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                        out.append('  ')
+                        i += 2
+                        break
+                    out.append('\n' if text[i] == '\n' else ' ')
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _parse_pubspec_path_deps(pubspec_path: str) -> dict[str, str]:
+        """Parse `{package_name: path}` entries from a pubspec.yaml using stdlib.
+
+        Handles both inline `{path: ...}` and indented multiline `path: ...`
+        under dependencies, dev_dependencies, and dependency_overrides.
+        """
+        if not os.path.isfile(pubspec_path):
+            return {}
+        try:
+            with open(pubspec_path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            return {}
+
+        dep_sections = {"dependencies", "dev_dependencies", "dependency_overrides"}
+        in_section = False
+        section_indent = -1
+        current_dep: str | None = None
+        dep_indent = -1
+        result: dict[str, str] = {}
+
+        for raw in lines:
+            # Strip trailing YAML comment (not inside quotes)
+            line = re.sub(r"\s+#.*$", "", raw.rstrip("\r\n"))
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+
+            if indent == 0:
+                m_sec = re.match(r"^([A-Za-z0-9_]+)\s*:", stripped)
+                if m_sec and m_sec.group(1) in dep_sections:
+                    in_section = True
+                    section_indent = indent
+                else:
+                    in_section = False
+                    section_indent = -1
+                current_dep = None
+                dep_indent = -1
+                continue
+
+            if not in_section or indent <= section_indent:
+                continue
+
+            # Inline map: `my_pkg: { path: cg/my_pkg }`
+            m_inline = re.match(
+                r"^([A-Za-z0-9_]+)\s*:\s*\{[^}]*\bpath\s*:\s*['\"]?([^'\",}\s]+)['\"]?",
+                stripped,
+            )
+            if m_inline:
+                result[m_inline.group(1)] = m_inline.group(2)
+                current_dep = None
+                dep_indent = -1
+                continue
+
+            # Multiline child `path: ...` under current_dep
+            if current_dep is not None and indent > dep_indent:
+                m_path = re.match(r"^path\s*:\s*['\"]?([^'\"\s]+)['\"]?", stripped)
+                if m_path:
+                    result[current_dep] = m_path.group(1)
+                continue
+
+            # New dependency key
+            m_dep = re.match(r"^([A-Za-z0-9_]+)\s*:(.*)$", stripped)
+            if m_dep:
+                current_dep = m_dep.group(1)
+                dep_indent = indent
+
+        return result
+
+    def _collect_dart_package_map(
+        self,
+        project_root: str,
+        installed_widgets: dict[str, dict] | None,
+        include_uninstalled: bool,
+    ) -> dict[str, tuple[str, str]]:
+        """Map Dart package names to (widget_id, raw_dir)."""
+        pkg_map: dict[str, tuple[str, str]] = {}
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+
+        # 1. From installed widgets' pubspec.yaml
+        for wid, info in (installed_widgets or {}).items():
+            lang = info.get("language")
+            if lang and lang != "flutter":
+                continue
+            dir_name = info.get("dir_name") or wid
+            dir_path = info.get("dir_path") or ""
+            if dir_path:
+                name = self._pubspec_name(dir_path)
+                if name:
+                    pkg_map[name] = (wid, dir_name)
+
+        # 2. From project pubspec.yaml path dependencies
+        pubspec = os.path.join(project_root, "pubspec.yaml")
+        for pkg_name, dep_path in self._parse_pubspec_path_deps(pubspec).items():
+            norm = dep_path.replace("\\", "/")
+            m = cg_path_re.search(norm)
+            if not m:
+                continue
+            raw_dir = m.group(1)
+            resolved = self._resolve_cg_dir(
+                raw_dir, installed_widgets, include_uninstalled
+            )
+            if resolved:
+                pkg_map[pkg_name] = resolved
+
+        return pkg_map
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        """Scan .dart files for package:<pkg>/... and relative cg/ imports."""
+        pkg_map = self._collect_dart_package_map(
+            project_root, installed_widgets, include_uninstalled
+        )
+        if not pkg_map and not installed_widgets and not include_uninstalled:
+            return []
+
+        cg_path_re = re.compile(r"(?:^|/)cg/([A-Za-z0-9_.-]+)")
+        directive_re = re.compile(
+            r"(?:^|[;\n])\s*(?:import|export)\s+['\"]([^'\"]+)['\"]([^;]*);"
+        )
+        show_re = re.compile(r"\bshow\s+([A-Za-z0-9_,\s]+?)(?=\bhide\b|$)")
+
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            cleaned = self._strip_dart_comments(raw)
+            lines = cleaned.splitlines()
+
+            for m in directive_re.finditer(cleaned):
+                uri = m.group(1).strip()
+                tail = m.group(2) or ""
+                resolved = None
+
+                if uri.startswith("package:"):
+                    pkg_name = uri[len("package:"):].split("/", 1)[0]
+                    resolved = pkg_map.get(pkg_name)
+                else:
+                    m_cg = cg_path_re.search(uri.replace("\\", "/"))
+                    if m_cg:
+                        resolved = self._resolve_cg_dir(
+                            m_cg.group(1), installed_widgets, include_uninstalled
+                        )
+
+                if resolved is None:
+                    continue
+
+                wid, rdir = resolved
+                kw_pos = cleaned.find("import", m.start(), m.end())
+                if kw_pos == -1:
+                    kw_pos = cleaned.find("export", m.start(), m.end())
+                if kw_pos == -1:
+                    kw_pos = m.start()
+                line_no = cleaned[:kw_pos].count("\n") + 1
+                scope = self._infer_brace_scope(lines, line_no - 1)
+
+                symbols: list[str] = []
+                m_show = show_re.search(tail)
+                if m_show:
+                    symbols = sorted({
+                        s.strip() for s in m_show.group(1).split(",") if s.strip()
+                    })
+
+                refs.append(self._make_usage_ref(
+                    fpath, project_root, line_no, scope, wid, rdir, symbols
+                ))
+
+        return refs
+
     # ---- cleanup -----------------------------------------------------------
 
     def cleanup(self, path: str) -> None:

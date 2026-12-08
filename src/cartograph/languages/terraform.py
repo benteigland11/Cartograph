@@ -27,6 +27,7 @@ Layout
       examples/   root config showing typical use
 """
 
+import bisect
 import glob as _glob
 import logging
 import os
@@ -501,3 +502,121 @@ class TerraformEngine(LanguageEngine):
                 except OSError:
                     pass
         self._cleanup_artifact_dirs(path)
+
+    def scan_widget_usage(
+        self,
+        files: list[str],
+        project_root: str,
+        installed_widgets: dict[str, dict] | None = None,
+        *,
+        include_uninstalled: bool = False,
+    ) -> list[dict]:
+        refs: list[dict] = []
+        for fpath in files:
+            try:
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    code = f.read()
+            except OSError:
+                continue
+
+            stripped = _strip_hcl_comments(code)
+            str_starts, str_ends = _hcl_string_spans(stripped)
+
+            for m in _TF_MODULE_BLOCK_RE.finditer(stripped):
+                if _tf_pos_in_spans(m.start(), str_starts, str_ends):
+                    continue
+                label = m.group(1)
+                body_start = m.end()
+                body_end = _find_matching_hcl_brace(stripped, body_start)
+                body = stripped[body_start:body_end]
+
+                for src_m in _TF_SOURCE_ATTR_RE.finditer(body):
+                    abs_pos = body_start + src_m.start()
+                    if _tf_pos_in_spans(abs_pos, str_starts, str_ends):
+                        continue
+                    source_val = src_m.group(1).strip().replace("\\", "/")
+                    cg_m = _TF_CG_PATH_RE.search(source_val)
+                    if not cg_m:
+                        continue
+                    resolved = self._resolve_cg_dir(
+                        cg_m.group(1), installed_widgets, include_uninstalled
+                    )
+                    if not resolved:
+                        continue
+                    wid, raw_dir = resolved
+                    line_no = stripped[:abs_pos].count("\n") + 1
+                    refs.append(
+                        self._make_usage_ref(
+                            fpath,
+                            project_root,
+                            line_no,
+                            f"module.{label}",
+                            wid,
+                            raw_dir,
+                            [],
+                        )
+                    )
+        return refs
+
+
+_TF_MODULE_BLOCK_RE = re.compile(r'\bmodule\s+"([^"]+)"\s*\{')
+_TF_SOURCE_ATTR_RE = re.compile(r'\bsource\s*=\s*"([^"]+)"')
+_TF_CG_PATH_RE = re.compile(r"(?:^|[\\/])cg[\\/]([^/\\'\"\s?]+)")
+
+
+def _tf_pos_in_spans(pos: int, starts: list[int], ends: list[int]) -> bool:
+    idx = bisect.bisect_right(starts, pos) - 1
+    return idx >= 0 and pos < ends[idx]
+
+
+def _hcl_string_spans(content: str) -> tuple[list[int], list[int]]:
+    """Return (starts, ends) of double-quoted strings in comment-stripped HCL."""
+    starts: list[int] = []
+    ends: list[int] = []
+    i = 0
+    n = len(content)
+    while i < n:
+        if content[i] == '"':
+            start = i
+            i += 1
+            while i < n:
+                if content[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if content[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            starts.append(start)
+            ends.append(i)
+            continue
+        i += 1
+    return starts, ends
+
+
+def _find_matching_hcl_brace(content: str, body_start: int) -> int:
+    """Return index of the closing `}` matching the `{` just before `body_start`."""
+    depth = 1
+    i = body_start
+    n = len(content)
+    in_string = False
+    while i < n:
+        ch = content[i]
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n

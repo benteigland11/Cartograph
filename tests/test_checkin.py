@@ -376,9 +376,9 @@ def _plant_sidecar(install_path, owner="alice",
 
 def test_checkin_cloud_version_conflict(carto_tmp, modified_widget):
     """Sidecar present + cloud says v1.5.0 + local manifest at v1.2.0 (local
-    BEHIND) must error with the cloud version and direction-aware guidance to
-    `cartograph upgrade` — proves the cloud baseline was consulted and the
-    message names the right rebase command, not `install`."""
+    BEHIND) must error with the cloud version and the merge guidance: download
+    the latest to a separate dir, and never overwrite the current copy (no
+    version edits, no `upgrade`)."""
     _plant_sidecar(modified_widget)
     with patch("cartograph.cloud.is_available", return_value=True), \
          patch("cartograph.cloud.inspect", return_value={
@@ -386,11 +386,13 @@ def test_checkin_cloud_version_conflict(carto_tmp, modified_widget):
          }):
         result = carto_tmp.checkin(modified_widget, reason="x")
     assert result["status"] == "error"
-    assert "v1.5.0" in result["message"]
-    assert "v1.2.0" in result["message"]
-    assert "cartograph upgrade" in result["message"]
-    # Must not steer the agent to `install` on an already-installed widget.
-    assert "install" not in result["message"].lower()
+    msg = result["message"]
+    assert "You attempted to check in widget" in msg
+    assert "v1.2.0" in msg
+    assert "cloud is ahead at v1.5.0" in msg
+    assert "--target <scratch-dir>" in msg
+    assert "DO NOT overwrite your current widget version" in msg
+    assert "meta.version" in msg
 
 
 def _set_local_version(widget_dir, version):
