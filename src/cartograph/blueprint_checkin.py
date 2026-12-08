@@ -102,15 +102,13 @@ def checkin_blueprint(carto, path: str, reason: str = "", version_bump: str = "m
                 baseline_data = None
 
     if baseline_version is not None:
-        local_version = data.get("version", "0.0.0")
-        if local_version != baseline_version:
-            return {
-                "status": "error",
-                "message": (
-                    f"Version conflict: local is v{local_version} but library is "
-                    f"v{baseline_version}. Restore from history first or sync versions."
-                ),
-            }
+        from .checkin import check_version_gate
+        gate = check_version_gate(
+            item_id, "blueprint", data.get("version", "0.0.0"), baseline_version,
+            "library", version_bump, "version",
+        )
+        if gate:
+            return gate
 
     # --- No-op guard: identical content blocks ---
     if is_update and baseline_data is not None:
@@ -162,22 +160,16 @@ def checkin_blueprint(carto, path: str, reason: str = "", version_bump: str = "m
     version = data.get("version", "0.1.0")
     should_bump = baseline_version is not None
     if should_bump:
-        try:
-            from packaging.version import Version as _Version
-            parsed = _Version(version)
-            major, minor, patch = parsed.major, parsed.minor, parsed.micro
-        except Exception:
+        # Bump from the library baseline, not the local manifest: they differ
+        # when the gate accepted a pre-applied bump, and bumping local would
+        # double-bump.
+        from .checkin import _bump_version
+        new_version = _bump_version(baseline_version, version_bump)
+        if new_version is None:
             return {
                 "status": "error",
-                "message": f"Cannot bump malformed version '{version}'. Fix to X.Y.Z first.",
+                "message": f"Cannot bump malformed version '{baseline_version}'. Fix to X.Y.Z first.",
             }
-        if version_bump == "major":
-            major, minor, patch = major + 1, 0, 0
-        elif version_bump == "minor":
-            minor, patch = minor + 1, 0
-        elif version_bump == "patch":
-            patch += 1
-        new_version = f"{major}.{minor}.{patch}"
     else:
         new_version = version
 

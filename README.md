@@ -145,6 +145,10 @@ Running or building a registry? The protocol contract - endpoints, the
 widget row schema, search ordering semantics, auth - is documented in
 [REGISTRY.md](REGISTRY.md).
 
+## Multi-agent swarm architecture
+
+Running multiple agents across projects? See [SWARM.md](SWARM.md) for how widgets compose into blueprints for mature projects, how project and enterprise rules eradicate bad patterns, and how first-come, first-served check-ins handle concurrent agent edits.
+
 ## Development
 
 ```bash

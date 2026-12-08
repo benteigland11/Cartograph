@@ -62,6 +62,72 @@ def _bump_version(version: str, kind: str) -> str | None:
     return f"{major}.{minor}.{patch}"
 
 
+def check_version_gate(item_id: str, kind: str, local_version: str,
+                       baseline_version: str, baseline_source: str,
+                       version_bump: str, version_field: str) -> dict | None:
+    """Shared widget/blueprint checkin version gate.
+
+    Compares the local manifest version against the resolved baseline
+    (library or cloud). Returns an error dict to hand back verbatim, or None
+    when checkin may proceed (versions equal, or local is exactly the
+    requested ``version_bump`` applied to the baseline).
+
+    ``kind`` is "widget" or "blueprint"; ``version_field`` names the manifest
+    key the user would edit ("meta.version" / "version").
+    """
+    if local_version == baseline_version:
+        return None
+
+    if _semver_key(local_version) < _semver_key(baseline_version):
+        # The baseline moved on since this copy was taken. Checking in would
+        # clobber that newer work. Agents tend to "fix" this by bumping the
+        # version field or running upgrade over their edits; both lose work,
+        # so the message forbids them explicitly.
+        return {
+            "status": "error",
+            "message": (
+                f"You attempted to check in {kind} {item_id} at v{local_version}. "
+                f"The {baseline_source} is ahead at v{baseline_version}. "
+                f"Download the latest {kind} and merge your changes into it: "
+                f"`cartograph install {item_id} --target <scratch-dir>`, port "
+                f"your edits onto that copy, then check in from there. "
+                f"DO NOT overwrite your current {kind} version: don't edit "
+                f"{version_field} to get past this check, and don't run "
+                f"`cartograph upgrade` on this copy - either one discards work."
+            ),
+        }
+
+    # Local ahead of baseline: the user hand-bumped the version instead of
+    # letting --bump do it. Accept it as a pre-applied bump IFF it exactly
+    # matches the requested bump applied to the baseline; otherwise error
+    # with the exact fix.
+    expected = _bump_version(baseline_version, version_bump)
+    if expected is None:
+        return {"status": "error",
+                "message": f"Cannot compare against malformed {baseline_source} "
+                           f"version '{baseline_version}'."}
+    if local_version == expected:
+        return None
+    intended = next(
+        (k for k in ("patch", "minor", "major")
+         if _bump_version(baseline_version, k) == local_version),
+        None,
+    )
+    if intended:
+        fix = (f"Your edit is a {intended} bump of v{baseline_version} - "
+               f"re-run with `--bump {intended}`.")
+    else:
+        fix = (f"v{local_version} isn't a clean patch/minor/major bump of "
+               f"v{baseline_version} - reset {version_field} to v{baseline_version} "
+               f"and let `--bump` set it.")
+    return {
+        "status": "error",
+        "message": f"{item_id}: local is v{local_version} but a {version_bump} "
+                   f"bump of {baseline_source} v{baseline_version} is v{expected}. "
+                   + fix,
+    }
+
+
 class _CheckinAbort(Exception):
     """Internal: abort the staged library write and return a clean error.
 
@@ -263,55 +329,15 @@ def checkin(carto, path: str, reason: str = "", version_bump: str = "minor",
         baseline_source = "library"
 
     if baseline_version is not None:
-        local_version = meta.get("version", "0.0.0")
-        if local_version != baseline_version:
-            local_behind = _semver_key(local_version) < _semver_key(baseline_version)
-            if local_behind:
-                # The widget already exists at a newer version. Re-applying edits
-                # on a stale copy would clobber that newer work, so rebase first:
-                # upgrade pulls the latest baseline, then re-apply and checkin.
-                return {
-                    "status": "error",
-                    "message": f"{item_id}: local is v{local_version} but {baseline_source} "
-                               f"already has v{baseline_version}. Run "
-                               f"`cartograph upgrade {item_id}` to get the latest, "
-                               f"re-apply your changes, then checkin.",
-                }
-            # local ahead of baseline — the user hand-bumped meta.version
-            # instead of letting --bump do it. Accept it as a pre-applied bump
-            # IFF it exactly matches the bump they asked for, applied to the
-            # resolved baseline (cloud when the sidecar routes there, else
-            # library). Otherwise their manual version is inconsistent with the
-            # requested --bump and we error with the exact value to use.
-            expected = _bump_version(baseline_version, version_bump)
-            if expected is None:
-                return {"status": "error",
-                        "message": f"Cannot compare against malformed {baseline_source} "
-                                   f"version '{baseline_version}'."}
-            if local_version != expected:
-                # Figure out which --bump level the manual edit corresponds to,
-                # so we can hand the user the exact command to run.
-                intended = next(
-                    (k for k in ("patch", "minor", "major")
-                     if _bump_version(baseline_version, k) == local_version),
-                    None,
-                )
-                if intended:
-                    fix = (f"Your edit is a {intended} bump of v{baseline_version} - "
-                           f"re-run with `--bump {intended}`.")
-                else:
-                    fix = (f"v{local_version} isn't a clean patch/minor/major bump of "
-                           f"v{baseline_version} - reset meta.version to v{baseline_version} "
-                           f"and let `--bump` set it.")
-                return {
-                    "status": "error",
-                    "message": f"{item_id}: local is v{local_version} but a {version_bump} "
-                               f"bump of {baseline_source} v{baseline_version} is v{expected}. "
-                               + fix,
-                }
-            # Valid pre-applied bump: fall through. new_version is computed from
-            # the baseline below, so it lands on exactly v{expected} == local
-            # with no double-bump.
+        gate = check_version_gate(
+            item_id, "widget", meta.get("version", "0.0.0"), baseline_version,
+            baseline_source, version_bump, "meta.version",
+        )
+        if gate:
+            return gate
+        # Valid pre-applied bump falls through: new_version is computed from
+        # the baseline below, so it lands on exactly the local version with
+        # no double-bump.
         # --- No-op guard ---
         # Runs against whichever baseline we resolved, as long as that baseline
         # has an implementation_hash to compare against. Library always does;
