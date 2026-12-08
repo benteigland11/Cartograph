@@ -10,10 +10,9 @@ jobs:
     needs: []
 
     # Wait for PyPI to have the package available, then verify wheel install,
-    # engine registration, and scaffolding across all supported languages.
-    # Engine scaffold() implementations are pure Python file generation and do
-    # not invoke external language toolchains; full toolchain validation runs
-    # on the exact same commit in test.yml before publish.
+    # engine registration, CLI create on preinstalled ubuntu-latest runtimes,
+    # and scaffold() output across all 19 engines. Full external-toolchain
+    # validation runs on the exact same commit in test.yml before publish.
     steps:
       - uses: actions/checkout@v6
 
@@ -66,6 +65,8 @@ jobs:
       - name: cartograph setup
         run: cartograph setup
 
+      # CLI create smoke checks for runtimes preinstalled on ubuntu-latest
+      # (cmd_create checks engine.check_available() before scaffolding).
       - name: cartograph create (python)
         run: cartograph create backend-ci-test-python --language python --domain backend --name "CI Test"
 
@@ -77,46 +78,11 @@ jobs:
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
 
-      - name: cartograph create (angular)
-        run: cartograph create frontend-ci-test-angular --language angular --domain frontend --name "CI Angular Test"
+      - name: cartograph create (javascript)
+        run: cartograph create frontend-ci-test-javascript --language javascript --domain frontend --name "CI JS Test"
 
-      - name: Verify angular widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "angular.json" -printf "%h" -quit)
-          echo "Angular widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/angular.json"
-          test -f "$WIDGET_DIR/package.json"
-          test -f "$WIDGET_DIR/karma.conf.js"
-          test -f "$WIDGET_DIR/ng-package.json"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-
-      - name: cartograph create (php)
-        run: cartograph create backend-ci-test-php --language php --domain backend --name "CI PHP Test"
-
-      - name: Verify php widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "composer.json" -printf "%h" -quit)
-          echo "PHP widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/composer.json"
-          test -f "$WIDGET_DIR/phpunit.xml"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-
-      - name: cartograph create (terraform)
-        run: cartograph create devops-ci-test-terraform --language terraform --domain devops --name "CI Terraform Test"
-
-      - name: Verify terraform widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 3 -name "versions.tf" -printf "%h" -quit)
-          # versions.tf lives in src/, so step up to the widget root
-          WIDGET_DIR=$(dirname "$WIDGET_DIR")
-          echo "Terraform widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/src/versions.tf"
-          test -f "$WIDGET_DIR/src/variables.tf"
-          test -f "$WIDGET_DIR/src/outputs.tf"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
+      - name: cartograph create (typescript)
+        run: cartograph create frontend-ci-test-typescript --language typescript --domain frontend --name "CI TS Test"
 
       - name: cartograph create (go)
         run: cartograph create universal-ci-test-go --language go --domain universal --name "CI Go Test"
@@ -130,108 +96,54 @@ jobs:
           test -d "$WIDGET_DIR/tests"
           test -d "$WIDGET_DIR/examples"
 
-      - name: cartograph create (rust)
-        run: cartograph create universal-ci-test-rust --language rust --domain universal --name "CI Rust Test"
+      - name: cartograph create (php)
+        run: cartograph create backend-ci-test-php --language php --domain backend --name "CI PHP Test"
 
-      - name: Verify rust widget structure
+      - name: Verify php widget structure
         run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "Cargo.toml" -printf "%h" -quit)
-          echo "Rust widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/Cargo.toml"
+          WIDGET_DIR=$(find cg -maxdepth 2 -name "composer.json" -printf "%h" -quit)
+          echo "PHP widget at: $WIDGET_DIR"
+          test -f "$WIDGET_DIR/composer.json"
+          test -f "$WIDGET_DIR/phpunit.xml"
           test -d "$WIDGET_DIR/src"
           test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
 
-      - name: cartograph create (gdscript)
-        run: cartograph create gamedev-ci-test-gdscript --language gdscript --domain gamedev --name "CI GDScript Test"
-
-      - name: Verify gdscript widget structure
+      # Verify engine.scaffold() works in the installed wheel for every
+      # supported language without needing external toolchains on PATH.
+      - name: Verify all engine scaffolds in wheel install
         run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "project.godot" -printf "%h" -quit)
-          echo "GDScript widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/project.godot"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
+          python -c "
+          import os, tempfile
+          from cartograph.languages import get_engine, supported_languages
 
-      - name: cartograph create (java)
-        run: cartograph create universal-ci-test-java --language java --domain universal --name "CI Java Test"
+          expected_files = {
+              'angular': ['angular.json', 'package.json', 'karma.conf.js', 'ng-package.json'],
+              'blender': ['src/__init__.py', 'tests/conftest.py'],
+              'csharp': ['cartograph-deps.props', 'tests/Tests.csproj', 'examples/Examples.csproj'],
+              'flutter': ['pubspec.yaml', 'analysis_options.yaml'],
+              'gdscript': ['project.godot'],
+              'go': ['go.mod'],
+              'java': ['build.gradle', 'settings.gradle', 'cartograph-deps.gradle'],
+              'kicad': ['src/__init__.py', 'examples/example_usage.py'],
+              'lean': ['lakefile.toml'],
+              'php': ['composer.json', 'phpunit.xml'],
+              'rust': ['Cargo.toml'],
+              'terraform': ['src/versions.tf', 'src/variables.tf', 'src/outputs.tf'],
+          }
 
-      - name: Verify java widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "build.gradle" -printf "%h" -quit)
-          echo "Java widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/build.gradle"
-          test -f "$WIDGET_DIR/settings.gradle"
-          test -f "$WIDGET_DIR/cartograph-deps.gradle"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
-
-      - name: cartograph create (lean)
-        run: cartograph create formal-ci-test-lean --language lean --domain formal --name "CI Lean Test"
-
-      - name: Verify lean widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "lakefile.toml" -printf "%h" -quit)
-          echo "Lean widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/lakefile.toml"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
-
-      - name: cartograph create (csharp)
-        run: cartograph create universal-ci-test-csharp --language csharp --domain universal --name "CI CSharp Test"
-
-      - name: Verify csharp widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "cartograph-deps.props" -printf "%h" -quit)
-          echo "CSharp widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/cartograph-deps.props"
-          test -n "$(find "$WIDGET_DIR/src" -name '*.csproj')"
-          test -f "$WIDGET_DIR/tests/Tests.csproj"
-          test -f "$WIDGET_DIR/examples/Examples.csproj"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
-
-      - name: cartograph create (flutter)
-        run: cartograph create frontend-ci-test-flutter --language flutter --domain frontend --name "CI Flutter Test"
-
-      - name: Verify flutter widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 2 -name "pubspec.yaml" -printf "%h" -quit)
-          echo "Flutter widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/pubspec.yaml"
-          test -f "$WIDGET_DIR/analysis_options.yaml"
-          test -d "$WIDGET_DIR/src"
-          test -d "$WIDGET_DIR/tests"
-          test -d "$WIDGET_DIR/examples"
-
-      - name: cartograph create (blender)
-        run: cartograph create modeling-ci-test-blender --language blender --domain modeling --name "CI Blender Test"
-
-      - name: Verify blender widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 3 -name "conftest.py" -printf "%h" -quit)
-          # conftest.py lives in tests/, so step up to the widget root
-          WIDGET_DIR=$(dirname "$WIDGET_DIR")
-          echo "Blender widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/src/__init__.py"
-          test -f "$WIDGET_DIR/tests/conftest.py"
-          test -d "$WIDGET_DIR/examples"
-
-      - name: cartograph create (kicad)
-        run: cartograph create modeling-ci-test-kicad --language kicad --domain modeling --name "CI KiCad Test"
-
-      - name: Verify kicad widget structure
-        run: |
-          WIDGET_DIR=$(find cg -maxdepth 1 -type d -name "*_kicad" | head -1)
-          echo "KiCad widget at: $WIDGET_DIR"
-          test -f "$WIDGET_DIR/src/__init__.py"
-          ls "$WIDGET_DIR"/tests/test_*.py
-          test -f "$WIDGET_DIR/examples/example_usage.py"
-          grep -q "kicad-cli" "$WIDGET_DIR"/tests/test_*.py
+          with tempfile.TemporaryDirectory() as tmp:
+              for lang in sorted(supported_languages()):
+                  engine = get_engine(lang)
+                  target = os.path.join(tmp, f'ci_test_{lang}')
+                  for d in ('src', 'tests', 'examples'):
+                      os.makedirs(os.path.join(target, d), exist_ok=True)
+                  engine.scaffold(target, 'ci_test', f'CI {lang} Test')
+                  for d in ('src', 'tests', 'examples'):
+                      assert os.listdir(os.path.join(target, d)), f'{lang} empty {d}/'
+                  for rel in expected_files.get(lang, []):
+                      assert os.path.isfile(os.path.join(target, rel)), f'{lang} missing {rel}'
+          print('all 19 engine scaffolds verified cleanly')
+          "
 
       - name: cartograph stats
         run: cartograph stats
