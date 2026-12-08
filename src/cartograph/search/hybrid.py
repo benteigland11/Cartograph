@@ -54,7 +54,7 @@ def _normalise(scores: list[float]) -> list[float]:
 
 class HybridBackend:
     # Floor used by query() before domain formatting. Callers that rank
-    # non-widget documents (the usage ledger) use the same value.
+    # non-widget documents (local trails) use the same value.
     min_score = _MIN_SCORE
 
     def __init__(self):
