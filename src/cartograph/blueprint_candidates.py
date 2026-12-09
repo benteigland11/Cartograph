@@ -128,6 +128,24 @@ def _count_scanned_glue_files(project_root: str, language: str | None) -> int:
     return len(seen)
 
 
+def _collect_trail_candidates(
+    abs_root: str,
+    norm_lang: str | None,
+    max_items: int | None,
+) -> list[dict]:
+    try:
+        from .trails import blueprint_graduation_candidates
+        items = blueprint_graduation_candidates(
+            project_root=abs_root,
+            language=norm_lang,
+        )
+        if max_items is not None:
+            items = items[:max_items]
+        return items
+    except Exception:
+        return []
+
+
 def find_blueprint_candidates(
     project_root: str,
     *,
@@ -171,6 +189,7 @@ def find_blueprint_candidates(
             "scanned_files": 0,
             "installed_widgets": len(installed_filtered),
             "candidates": [],
+            "trail_candidates": _collect_trail_candidates(abs_root, norm_lang, max_items),
         }
 
     refs = scan_project_widget_usage(abs_root, include_blueprints=False)
@@ -360,58 +379,75 @@ def find_blueprint_candidates(
         "scanned_files": scanned_files,
         "installed_widgets": len(installed_filtered),
         "candidates": all_candidates,
+        "trail_candidates": _collect_trail_candidates(abs_root, norm_lang, max_items),
     }
 
 
 def format_candidates_table(result: dict) -> str:
     """Format blueprint candidates output as an aligned human-readable ranking."""
     candidates = result.get("candidates") or []
+    trail_candidates = result.get("trail_candidates") or []
     scanned = result.get("scanned_files", 0)
     installed = result.get("installed_widgets", 0)
 
-    if not candidates:
+    if not candidates and not trail_candidates:
         return (
             f"No blueprint candidates found "
             f"(scanned {scanned} glue file{'s' if scanned != 1 else ''}, "
             f"{installed} installed widget{'s' if installed != 1 else ''})."
         )
 
-    lines = [
-        f"Blueprint candidates ({len(candidates)} found; "
-        f"scanned {scanned} glue file{'s' if scanned != 1 else ''}, "
-        f"{installed} installed widget{'s' if installed != 1 else ''}):",
-        "",
-    ]
+    lines: list[str] = []
+    if candidates:
+        lines.extend([
+            f"Blueprint candidates ({len(candidates)} found; "
+            f"scanned {scanned} glue file{'s' if scanned != 1 else ''}, "
+            f"{installed} installed widget{'s' if installed != 1 else ''}):",
+            "",
+        ])
 
-    rank_w = max(4, len(str(len(candidates))) + 1)
-    score_w = 6
-    lang_w = max(8, max(len(c["language"]) for c in candidates))
+        rank_w = max(4, len(str(len(candidates))) + 1)
+        score_w = 6
+        lang_w = max(8, max(len(c["language"]) for c in candidates))
 
-    header = (
-        f"  {'RANK':<{rank_w}}  {'SCORE':>{score_w}}  {'LANGUAGE':<{lang_w}}  "
-        f"WIDGETS"
-    )
-    lines.append(header)
-    lines.append("  " + "-" * (len(header) - 2))
-
-    for idx, cand in enumerate(candidates, 1):
-        widgets_str = ", ".join(cand["widgets"])
-        reasons_str = "; ".join(cand.get("reasons") or [])
-        lines.append(
-            f"  #{idx:<{rank_w - 1}}  {cand['score']:>{score_w}.2f}  "
-            f"{cand['language']:<{lang_w}}  {widgets_str}"
+        header = (
+            f"  {'RANK':<{rank_w}}  {'SCORE':>{score_w}}  {'LANGUAGE':<{lang_w}}  "
+            f"WIDGETS"
         )
-        detail_parts = []
-        if reasons_str:
-            detail_parts.append(reasons_str)
-        if cand.get("files"):
-            preview = ", ".join(cand["files"][:3])
-            if len(cand["files"]) > 3:
-                preview += f" (+{len(cand['files']) - 3} more)"
-            detail_parts.append(f"files: {preview}")
-        if detail_parts:
-            indent = " " * (2 + rank_w + 2 + score_w + 2 + lang_w + 2)
-            lines.append(f"{indent}[{' | '.join(detail_parts)}]")
+        lines.append(header)
+        lines.append("  " + "-" * (len(header) - 2))
+
+        for idx, cand in enumerate(candidates, 1):
+            widgets_str = ", ".join(cand["widgets"])
+            reasons_str = "; ".join(cand.get("reasons") or [])
+            lines.append(
+                f"  #{idx:<{rank_w - 1}}  {cand['score']:>{score_w}.2f}  "
+                f"{cand['language']:<{lang_w}}  {widgets_str}"
+            )
+            detail_parts = []
+            if reasons_str:
+                detail_parts.append(reasons_str)
+            if cand.get("files"):
+                preview = ", ".join(cand["files"][:3])
+                if len(cand["files"]) > 3:
+                    preview += f" (+{len(cand['files']) - 3} more)"
+                detail_parts.append(f"files: {preview}")
+            if detail_parts:
+                indent = " " * (2 + rank_w + 2 + score_w + 2 + lang_w + 2)
+                lines.append(f"{indent}[{' | '.join(detail_parts)}]")
+
+    if trail_candidates:
+        if lines:
+            lines.append("")
+        lines.append(f"Trail-based blueprint candidates ({len(trail_candidates)} found):")
+        lines.append("")
+        for idx, tc in enumerate(trail_candidates, 1):
+            widgets_str = ", ".join(tc.get("widgets") or [])
+            lines.append(
+                f"  #{idx}  {tc['trail_id']} "
+                f"({tc['walk_count']} walks across {tc['project_count']} projects) - {tc['intent']}"
+            )
+            lines.append(f"      widgets: {widgets_str}")
 
     lines.append("")
     lines.append(

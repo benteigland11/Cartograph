@@ -31,6 +31,9 @@ SIMILAR_LIMIT = 5
 GIT_TIMEOUT_SECONDS = 2
 LOCK_TIMEOUT_SECONDS = 30
 AUTO_LINK_ACTIONS = frozenset({"install", "upgrade", "create", "checkin", "link"})
+BLUEPRINT_GRADUATION_MIN_WALKS = 3
+BLUEPRINT_GRADUATION_MIN_PROJECTS = 2
+BLUEPRINT_GRADUATION_MIN_WIDGETS = 2
 
 
 def trails_store_paths() -> tuple[str, str, str]:
@@ -256,13 +259,16 @@ def search_trails(
     if limit < 1:
         return {"error": "limit must be >= 1"}
 
-    trails_path, _walks_path, _lock_path = trails_store_paths()
-    committed = _read_committed_trails(trails_path)
+    trails_path, _walks_path, lock_path = trails_store_paths()
+    identity = project_identity(project_root)
+    project_key = identity["project_key"]
+    with _store_lock(lock_path):
+        committed = _read_committed_trails(trails_path)
+        committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
     if not committed:
         return {"status": "success", "query": q, "count": 0, "trails": []}
 
     hits = _score_trails(q, committed)
-    project_key = project_identity(project_root)["project_key"]
 
     # Sort: highest relevance score, then walk_count, then updated_at
     hits.sort(key=lambda item: item[0].get("updated_at") or "", reverse=True)
@@ -304,6 +310,7 @@ def begin_trail(
             return _active_conflict_error(active["id"])
 
         committed = _read_committed_trails(trails_path)
+        committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
         by_id = {t["id"]: t for t in committed if isinstance(t.get("id"), str)}
         existing_ids = set(by_id.keys())
         for w in walks["active"].values():
@@ -417,6 +424,7 @@ def open_trail(
             resumed = True
         else:
             committed = _read_committed_trails(trails_path)
+            committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
             target = next((t for t in committed if t.get("id") == tid), None)
             if target is None:
                 return {"error": f"Trail '{tid}' not found."}
@@ -708,6 +716,7 @@ def trail_status(*, project_root: str = ".") -> dict:
     with _store_lock(lock_path):
         walks = _read_walks(walks_path)
         committed = _read_committed_trails(trails_path)
+        committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
         active = walks["active"].get(project_key)
         paused = walks["paused"].get(project_key, [])
         closed = _closed_trails_for_project(committed, project_key)
@@ -800,8 +809,16 @@ def end_trail(
 
         effective = _effective_widgets(active)
         had_edits = bool(active.get("staged_links") or active.get("staged_unlinks"))
+        effective_ids = {w["widget_id"] for w in effective if w.get("widget_id")}
+        unlinked_used = _detect_unlinked_used_widgets(project_root, effective_ids, _prefixes())
         warnings: list[str] = []
-        if not had_edits:
+        if unlinked_used:
+            ids_text = ", ".join(item["widget_id"] for item in unlinked_used)
+            warnings.append(
+                f"Detected installed widget(s) imported in project code but not linked to this trail: "
+                f"{ids_text}. Run 'cartograph trail link <widget_id>' if they were part of this work."
+            )
+        elif not had_edits:
             warnings.append(
                 "No widget edits were recorded during this walk. "
                 "Consider linking reused widgets with 'cartograph trail link <widget_id>' "
@@ -810,6 +827,7 @@ def end_trail(
 
         now = _now_text()
         committed = _read_committed_trails(trails_path)
+        committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
         by_id = {t["id"]: t for t in committed if isinstance(t.get("id"), str)}
 
         # --fork: leave original untouched, save new trail with forked_from
@@ -856,13 +874,16 @@ def end_trail(
                 walks,
                 _read_committed_trails(trails_path),
             )
-            return {
+            fork_res: dict = {
                 "status": "success",
                 "action": "forked",
                 "forked_from": old_id,
                 "trail": _format_committed_trail(new_trail),
                 "warnings": warnings,
             }
+            if unlinked_used:
+                fork_res["unlinked_widgets_in_use"] = unlinked_used
+            return fork_res
 
         # Default: commit walk
         tid = active["id"]
@@ -870,15 +891,20 @@ def end_trail(
             del walks["active"][project_key]
             _write_walks(walks_path, walks)
             _sync_project_trails_file(project_root, project_key, walks, committed)
-            return {
+            drop_warnings = list(warnings) if unlinked_used else []
+            drop_warnings.append(
+                "No widgets were linked to this new trail; it was dropped instead of saved."
+            )
+            drop_res: dict = {
                 "status": "success",
                 "action": "dropped",
                 "trail_id": tid,
                 "message": f"Dropped empty new trail '{tid}' with 0 widgets instead of indexing noise.",
-                "warnings": [
-                    "No widgets were linked to this new trail; it was dropped instead of saved."
-                ],
+                "warnings": drop_warnings,
             }
+            if unlinked_used:
+                drop_res["unlinked_widgets_in_use"] = unlinked_used
+            return drop_res
 
         prev = by_id.get(tid)
         if prev is not None:
@@ -918,12 +944,18 @@ def end_trail(
             _read_committed_trails(trails_path),
         )
 
-    return {
+    commit_res: dict = {
         "status": "success",
         "action": "committed",
         "trail": _format_committed_trail(saved_trail),
         "warnings": warnings,
     }
+    if unlinked_used:
+        commit_res["unlinked_widgets_in_use"] = unlinked_used
+    grad = _trail_graduation_candidate(saved_trail, _safe_installed_bp_dep_sets(project_root))
+    if grad is not None:
+        commit_res["blueprint_candidate"] = grad
+    return commit_res
 
 
 def erase_trails(
@@ -1306,6 +1338,232 @@ def _sync_project_trails_file(
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def blueprint_graduation_candidates(
+    trails: list[dict] | None = None,
+    *,
+    project_root: str | None = None,
+    language: str | None = None,
+) -> list[dict]:
+    """Return committed trails ready to graduate into a blueprint.
+
+    A trail qualifies when it has at least ``BLUEPRINT_GRADUATION_MIN_WALKS``
+    walks across ``BLUEPRINT_GRADUATION_MIN_PROJECTS`` projects and links at
+    least ``BLUEPRINT_GRADUATION_MIN_WIDGETS`` widgets not already covered by
+    an installed blueprint in ``project_root``.
+    """
+    if trails is None:
+        if not trails_enabled():
+            return []
+        trails_path, _walks_path, lock_path = trails_store_paths()
+        with _store_lock(lock_path):
+            committed = _read_committed_trails(trails_path)
+            if project_root:
+                identity = project_identity(project_root)
+                committed = _hydrate_from_project_manifest(project_root, identity, trails_path, committed)
+    else:
+        committed = list(trails)
+
+    bp_dep_sets = _safe_installed_bp_dep_sets(project_root) if project_root else []
+    lang_suffix = f"-{language.strip().lower()}" if language else None
+    results: list[dict] = []
+    for trail in committed:
+        cand = _trail_graduation_candidate(trail, bp_dep_sets)
+        if cand is None:
+            continue
+        if lang_suffix:
+            matching = [w for w in cand["widgets"] if w.lower().endswith(lang_suffix)]
+            if len(matching) < BLUEPRINT_GRADUATION_MIN_WIDGETS:
+                continue
+        results.append(cand)
+    results.sort(key=lambda c: (-c["walk_count"], -c["project_count"], -len(c["widgets"]), c["trail_id"]))
+    return results
+
+
+def _safe_installed_bp_dep_sets(project_root: str | None) -> list[frozenset[str]]:
+    if not project_root:
+        return []
+    try:
+        from .blueprint_candidates import _installed_blueprint_dep_sets
+        return _installed_blueprint_dep_sets(project_root)
+    except Exception:
+        return []
+
+
+def _trail_graduation_candidate(
+    trail: dict,
+    bp_dep_sets: list[frozenset[str]],
+) -> dict | None:
+    walk_count = int(trail.get("walk_count") or 0)
+    projects = [p for p in (trail.get("projects") or []) if isinstance(p, dict)]
+    project_count = len({p.get("project_key") for p in projects if p.get("project_key")})
+    widget_ids = [
+        w["widget_id"]
+        for w in (trail.get("widgets") or [])
+        if isinstance(w, dict) and w.get("widget_id")
+    ]
+    if (
+        walk_count < BLUEPRINT_GRADUATION_MIN_WALKS
+        or project_count < BLUEPRINT_GRADUATION_MIN_PROJECTS
+        or len(widget_ids) < BLUEPRINT_GRADUATION_MIN_WIDGETS
+    ):
+        return None
+    if bp_dep_sets:
+        try:
+            from .blueprint_candidates import _is_covered_by_blueprint
+            from .engine import normalize_widget_id
+            wset = frozenset(normalize_widget_id(w) for w in widget_ids)
+            if _is_covered_by_blueprint(wset, bp_dep_sets):
+                return None
+        except Exception:
+            pass
+    tid = trail.get("id") or ""
+    intent = trail.get("intent") or ""
+    return {
+        "trail_id": tid,
+        "intent": intent,
+        "walk_count": walk_count,
+        "project_count": project_count,
+        "widgets": widget_ids,
+        "suggestion": (
+            f"Trail '{tid}' has been walked {walk_count} times across {project_count} projects "
+            f"with {len(widget_ids)} widgets. Consider graduating it into a blueprint."
+        ),
+    }
+
+
+def _git_changed_files(project_root: str) -> set[str]:
+    """Return relative POSIX paths of modified/untracked files in ``project_root``."""
+    proc = _git(["status", "--porcelain"], project_root)
+    if proc is None or proc.returncode != 0:
+        return set()
+    changed: set[str] = set()
+    for raw_line in proc.stdout.splitlines():
+        if len(raw_line) < 4:
+            continue
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"').replace("\\", "/")
+        if path_part:
+            changed.add(path_part)
+    return changed
+
+
+def _detect_unlinked_used_widgets(
+    project_root: str,
+    linked_widget_ids: set[str],
+    prefixes: list[str],
+) -> list[dict]:
+    """Find installed widgets imported in project glue code but not linked to the active trail."""
+    try:
+        from .widget_usage import scan_project_widget_usage
+        refs = scan_project_widget_usage(project_root)
+    except Exception:
+        return []
+    if not refs:
+        return []
+
+    dirty_files = _git_changed_files(project_root)
+    if dirty_files:
+        dirty_refs = [
+            r for r in refs
+            if (r.get("file") or "").replace("\\", "/") in dirty_files
+        ]
+        if dirty_refs:
+            refs = dirty_refs
+
+    by_widget: dict[str, set[str]] = {}
+    for ref in refs:
+        wid = ref.get("widget_id")
+        if not wid:
+            continue
+        if any(_same_widget(linked, wid, prefixes) for linked in linked_widget_ids):
+            continue
+        fpath = (ref.get("file") or "").replace("\\", "/")
+        by_widget.setdefault(wid, set()).add(fpath)
+
+    return [
+        {"widget_id": wid, "files": sorted(f for f in files if f)}
+        for wid, files in sorted(by_widget.items())
+    ]
+
+
+def _read_project_trails_file(project_root: str) -> dict | None:
+    manifest_path = project_trails_path(project_root)
+    if not os.path.isfile(manifest_path):
+        return None
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+def _hydrate_from_project_manifest(
+    project_root: str,
+    identity: dict,
+    trails_path: str,
+    committed: list[dict],
+) -> list[dict]:
+    """Import closed trails from ``<project_root>/.cartograph/trails.json`` if missing locally."""
+    if not trails_enabled():
+        return committed
+    manifest = _read_project_trails_file(project_root)
+    if not manifest:
+        return committed
+    closed_entries = manifest.get("closed")
+    if not isinstance(closed_entries, list) or not closed_entries:
+        return committed
+
+    existing_ids = {t["id"] for t in committed if isinstance(t, dict) and isinstance(t.get("id"), str)}
+    hydrated = list(committed)
+    for entry in closed_entries:
+        if not isinstance(entry, dict):
+            continue
+        tid = entry.get("id")
+        intent = entry.get("intent")
+        if not isinstance(tid, str) or not tid or tid in existing_ids:
+            continue
+        if not isinstance(intent, str) or not intent.strip():
+            continue
+        raw_widgets = entry.get("widgets") or []
+        widgets: list[dict] = []
+        for w in raw_widgets:
+            if not isinstance(w, dict) or not w.get("widget_id"):
+                continue
+            widgets.append({
+                "widget_id": w["widget_id"],
+                "owner": w.get("owner"),
+                "version": w.get("version") or "unknown",
+                "note": w.get("note"),
+                "added_at": w.get("added_at") or entry.get("closed_at") or _now_text(),
+                "last_action": w.get("last_action") or "link",
+            })
+        if not widgets:
+            continue
+        closed_at = entry.get("closed_at") or _now_text()
+        record = {
+            "id": tid,
+            "intent": intent,
+            "walk_count": max(1, int(entry.get("walk_count") or 1)),
+            "widgets": widgets,
+            "summary": entry.get("summary"),
+            "forked_from": entry.get("forked_from"),
+            "seeded_from": None,
+            "projects": [_project_entry(identity, closed_at)],
+            "created_at": closed_at,
+            "updated_at": closed_at,
+        }
+        try:
+            _upsert_committed_trail(trails_path, record)
+            hydrated.append(record)
+            existing_ids.add(tid)
+        except OSError:
+            continue
+    return hydrated
 
 
 def _generate_trail_id(intent: str, existing_ids: set[str]) -> str:
