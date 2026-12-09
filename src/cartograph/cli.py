@@ -519,8 +519,8 @@ def cmd_search(args):
     # Prior use is a separate pool. It does not reorder local or registry
     # rows and it does not spend the top_k budget.
     prior_block = None
-    if not getattr(args, "no_ledger", False):
-        from .usage_ledger import prior_for_search
+    if not getattr(args, "no_trails", False):
+        from .trails import prior_for_search
         library_versions = {
             w["id"]: w.get("version") or "unknown"
             for w in getattr(carto, "widgets", [])
@@ -628,11 +628,11 @@ def _cloud_install_note(result):
 
 
 def _with_prior_use(result):
-    """Attach the latest ledger hit to an inspect payload, when one exists."""
+    """Attach the latest trail hit to an inspect payload, when one exists."""
     if not isinstance(result, dict) or "error" in result:
         return result
     try:
-        from .usage_ledger import prior_use_for
+        from .trails import prior_use_for
         prior = prior_use_for(str(result.get("id") or ""))
     except Exception:
         return result
@@ -641,9 +641,8 @@ def _with_prior_use(result):
     return result
 
 
-def _stamp_usage(result, *, action, widget_token, project_root, purpose,
-                 version=None, previous_version=None, carry_purpose=False):
-    """Record a successful widget command. Ledger failures stay on the result."""
+def _auto_link_trail(result, *, action, widget_token, project_root, version=None):
+    """Auto-link a widget to the active trail in project_root when one is active."""
     if not isinstance(result, dict):
         return result
     if result.get("status") == "error" or "error" in result:
@@ -651,29 +650,26 @@ def _stamp_usage(result, *, action, widget_token, project_root, purpose,
     try:
         from .blueprints import is_blueprint_id
         from .engine import normalize_widget_id
-        from .usage_ledger import parse_widget_token, record_usage
-        wid = result.get("widget_id") or widget_token or ""
+        from .trails import auto_link_if_active, parse_widget_token
+        wid = result.get("widget_id") or result.get("id") or widget_token or ""
         canonical, parsed_owner = parse_widget_token(str(wid))
-        if is_blueprint_id(normalize_widget_id(canonical)):
+        if not canonical or is_blueprint_id(normalize_widget_id(canonical)):
             return result
         owner = parsed_owner
         token = str(widget_token or "")
         if token.startswith("@"):
             owner = token[1:].split("/", 1)[0] or owner
-        info = record_usage(
-            action,
+        info = auto_link_if_active(
+            action=action,
             widget_id=canonical,
-            version=version if version is not None else result.get("version"),
-            purpose=purpose,
             project_root=project_root,
+            version=version if version is not None else result.get("version"),
             owner=owner,
-            previous_version=previous_version,
-            carry_purpose=carry_purpose,
         )
     except Exception as exc:
-        info = {"recorded": False, "error": str(exc)}
+        info = {"linked": False, "error": str(exc)}
     if info is not None:
-        result["usage_ledger"] = info
+        result["trail"] = info
     return result
 
 
@@ -685,12 +681,11 @@ def cmd_install(args):
     )
     if result.get("status") == "error" or "error" in result:
         err(result)
-    result = _stamp_usage(
+    result = _auto_link_trail(
         result,
         action="install",
         widget_token=args.widget_id,
         project_root=os.path.abspath(args.target),
-        purpose=getattr(args, "purpose", None),
     )
     out(result)
     _cloud_install_note(result)
@@ -803,20 +798,9 @@ def _resolve_installed_widget(widget_dir: str, default_target: str):
 
 def cmd_uninstall(args):
     widget_id, target_dir, _ = _resolve_installed_widget(args.widget_dir, os.getcwd())
-    from .usage_ledger import installed_version
-    version = installed_version(target_dir, widget_id)
     result = _carto().uninstall(widget_id=widget_id, target_dir=target_dir)
     if result.get("status") == "error" or "error" in result:
         err(result)
-    result = _stamp_usage(
-        result,
-        action="uninstall",
-        widget_token=widget_id,
-        project_root=target_dir,
-        purpose=getattr(args, "purpose", None),
-        version=version,
-        carry_purpose=True,
-    )
     out(result)
 
 
@@ -829,99 +813,189 @@ def cmd_upgrade(args):
     )
     if result.get("status") == "error" or "error" in result:
         err(result)
-    result = _stamp_usage(
+    result = _auto_link_trail(
         result,
         action="upgrade",
         widget_token=widget_id,
         project_root=target_dir,
-        purpose=getattr(args, "purpose", None),
-        previous_version=result.get("previous_version"),
-        carry_purpose=True,
     )
     out(result)
     _cloud_install_note(result)
 
 
-def cmd_ledger(args):
-    """List, note, or forget local widget use history. Always JSON."""
-    from .usage_ledger import (
-        forget_events,
-        ledger_enabled,
-        list_events,
-        normalize_purpose,
-        record_usage,
+def _library_versions_map() -> dict[str, str]:
+    carto = _carto()
+    return {
+        w["id"]: w.get("version") or "unknown"
+        for w in getattr(carto, "widgets", [])
+        if isinstance(w, dict) and w.get("id")
+    }
+
+
+def _install_trail_widgets(widgets: list[dict], project_root: str) -> dict:
+    from .trails import annotate_trail_widgets
+    lib_versions = _library_versions_map()
+    annotated = annotate_trail_widgets(
+        widgets,
+        project_root=project_root,
+        library_versions=lib_versions,
     )
-    action = getattr(args, "action", None) or "list"
-    project_root = os.path.abspath(getattr(args, "target", None) or ".")
-    if action == "list":
-        result = list_events(
-            limit=args.limit if getattr(args, "limit", None) is not None else 50,
-            widget_id=getattr(args, "widget_filter", None),
-            project_only=bool(getattr(args, "project", False)),
-            project_root=project_root,
-        )
-        if "error" in result:
-            err(result)
-        out(result)
-        return
-    if action == "note":
-        if not ledger_enabled():
-            err({
-                "error": "Usage ledger is disabled. Enable it with: "
-                         "cartograph config usage-ledger true",
+    installed = []
+    skipped = []
+    failed = []
+    carto = _carto()
+    for row in annotated:
+        wid = row["widget_id"]
+        if row["status"] != "missing":
+            skipped.append({
+                "widget_id": wid,
+                "status": row["status"],
+                "installed_version": row["installed_version"],
             })
-        widget_id = getattr(args, "widget_id", None)
-        if not widget_id:
-            err({"error": "Usage: cartograph ledger note <widget_id> --purpose TEXT"})
-        try:
-            purpose = normalize_purpose(getattr(args, "purpose", None))
-        except ValueError as exc:
-            err({"error": str(exc)})
-        if not purpose:
-            err({"error": "note requires --purpose"})
-        version = _note_version(widget_id, project_root, getattr(args, "version", None))
-        info = record_usage(
-            "note",
-            widget_id=widget_id,
-            version=version,
-            purpose=purpose,
-            project_root=project_root,
-        )
-        if not info or not info.get("recorded"):
-            err({"error": (info or {}).get("error") or "Could not record ledger note"})
-        out({
-            "status": "success",
-            "widget_id": widget_id,
-            "purpose": purpose,
-            "usage_ledger": info,
+            continue
+        res = carto.install(widget_id=wid, target_dir=project_root)
+        if res.get("status") == "error" or "error" in res:
+            failed.append({
+                "widget_id": wid,
+                "error": res.get("error") or res.get("message") or "install failed",
+            })
+        else:
+            installed.append({
+                "widget_id": wid,
+                "version": res.get("version") or "unknown",
+                "status": "installed",
+            })
+    return {"installed": installed, "skipped": skipped, "failed": failed}
+
+
+def cmd_trail_search(args):
+    from .trails import search_trails
+    result = search_trails(
+        args.query,
+        project_root=os.getcwd(),
+        limit=args.limit,
+    )
+    if "error" in result:
+        err(result)
+    out(result)
+
+
+def cmd_trail_begin(args):
+    from .trails import begin_trail, trails_enabled
+    if not trails_enabled():
+        err({
+            "error": "Trails are disabled. Enable them with: cartograph config trails true",
         })
-        return
-    if action == "forget":
-        result = forget_events(
-            widget_id=getattr(args, "widget_filter", None) or getattr(args, "widget_id", None),
-            project_only=bool(getattr(args, "project", False)),
-            everything=bool(getattr(args, "forget_all", False)),
+    result = begin_trail(
+        args.intent,
+        from_id=getattr(args, "from_id", None),
+        project_root=os.getcwd(),
+    )
+    if "error" in result:
+        err(result)
+    out(result)
+
+
+def cmd_trail_open(args):
+    from .trails import annotate_trail_widgets, open_trail, trails_enabled
+    if not trails_enabled():
+        err({
+            "error": "Trails are disabled. Enable them with: cartograph config trails true",
+        })
+    project_root = os.getcwd()
+    lib_versions = _library_versions_map()
+    result = open_trail(
+        args.trail_id,
+        project_root=project_root,
+        library_versions=lib_versions,
+    )
+    if "error" in result:
+        err(result)
+    if getattr(args, "install", False):
+        install_results = _install_trail_widgets(result["widgets"], project_root)
+        result["install_results"] = install_results
+        result["widgets"] = annotate_trail_widgets(
+            result["widgets"],
             project_root=project_root,
+            library_versions=lib_versions,
         )
-        if "error" in result:
-            err(result)
-        out(result)
-        return
-    err({"error": f"Unknown ledger action '{action}'. Use list, note, or forget."})
+    out(result)
 
 
-def _note_version(widget_id: str, project_root: str, explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    from .usage_ledger import installed_version, parse_widget_token
-    found = installed_version(project_root, widget_id)
-    if found != "unknown":
-        return found
-    canonical, _owner = parse_widget_token(widget_id)
-    for widget in _carto().widgets:
-        if widget.get("id") in (canonical, widget_id):
-            return widget.get("version") or "unknown"
-    return "unknown"
+def cmd_trail_install(args):
+    from .trails import get_trail_widgets_for_install
+    project_root = os.getcwd()
+    resolved = get_trail_widgets_for_install(
+        getattr(args, "trail_id", None),
+        project_root=project_root,
+    )
+    if "error" in resolved:
+        err(resolved)
+    install_results = _install_trail_widgets(resolved["widgets"], project_root)
+    status = "partial" if install_results["failed"] else "success"
+    payload = {
+        "status": status,
+        "trail_id": resolved["trail_id"],
+        "installed": install_results["installed"],
+        "skipped": install_results["skipped"],
+        "failed": install_results["failed"],
+    }
+    if install_results["failed"] and not install_results["installed"] and not install_results["skipped"]:
+        err({"error": "Failed to install trail widgets.", **payload})
+    out(payload)
+
+
+def cmd_trail_link(args):
+    from .trails import link_widget
+    result = link_widget(
+        args.widget_id,
+        note=getattr(args, "note", None),
+        project_root=os.getcwd(),
+    )
+    if "error" in result:
+        err(result)
+    out(result)
+
+
+def cmd_trail_unlink(args):
+    from .trails import unlink_widget
+    result = unlink_widget(
+        args.widget_id,
+        project_root=os.getcwd(),
+    )
+    if "error" in result:
+        err(result)
+    out(result)
+
+
+def cmd_trail_status(args):
+    from .trails import trail_status
+    out(trail_status(project_root=os.getcwd()))
+
+
+def cmd_trail_end(args):
+    from .trails import end_trail
+    result = end_trail(
+        summary=getattr(args, "summary", None),
+        fork_intent=getattr(args, "fork_intent", None),
+        pause=bool(getattr(args, "pause", False)),
+        abandon=bool(getattr(args, "abandon", False)),
+        project_root=os.getcwd(),
+    )
+    if "error" in result:
+        err(result)
+    out(result)
+
+
+def cmd_trail_erase(args):
+    from .trails import erase_trails
+    result = erase_trails(
+        trail_id=getattr(args, "trail_id", None),
+        everything=bool(getattr(args, "erase_all", False)),
+    )
+    if "error" in result:
+        err(result)
+    out(result)
 
 
 def cmd_delete(args):
@@ -998,6 +1072,12 @@ def cmd_create(args):
     )
     if result.get("status") == "error" or "error" in result:
         err(result)
+    result = _auto_link_trail(
+        result,
+        action="create",
+        widget_token=result.get("widget_id") or args.widget_id,
+        project_root=target_abs,
+    )
     out(result)
 
 
@@ -1423,6 +1503,20 @@ def cmd_checkin(args):
             push_summary = _force_push(result, install_path=install_path, reason=args.reason)
             if push_summary:
                 result["publish"] = push_summary
+    from .engine import DEFAULT_INSTALL_DIR
+    parent = os.path.dirname(os.path.abspath(install_path))
+    checkin_project_root = (
+        os.path.dirname(parent)
+        if os.path.basename(parent) == DEFAULT_INSTALL_DIR
+        else os.getcwd()
+    )
+    result = _auto_link_trail(
+        result,
+        action="checkin",
+        widget_token=result.get("widget_id") or result.get("id") or "",
+        project_root=checkin_project_root,
+        version=result.get("new_version") or result.get("version"),
+    )
     out(result)
 
 
@@ -3136,7 +3230,7 @@ Only project specific wiring should not be made into widgets.
 
 1. Plan what components you need before building
 2. Decide whether new implementation can just be an improvement on currently used widgets. Read the widgets before deciding.
-3. Search the library before writing new logic. `cartograph search` lists prior uses from this machine first when the local hybrid scorer matches the widget id, the recorded purpose, the project directory name, or the git origin. Pass `--purpose` on install so the next search can recall why that widget was chosen.
+3. Search the library before writing new logic. `cartograph search` lists prior uses from local trails first when the hybrid scorer matches the widget id, trail intent, notes, or project. Use `cartograph trail begin "<intent>"` before building so widgets are auto-linked into reusable cross-project trails.
 4. Install widgets, then write glue code to connect them. Don't edit widget source directly for this step.
 5. If you do edit a widget, only do so if you intend to check it back in as an improvement for the general logic of the widget.
 6. Validate before checking in, check in before publishing
@@ -4113,10 +4207,10 @@ def _build_cli() -> AgentCLI:
             "help": "Search the widget library",
             "description": (
                 "Search the local library and configured registries.\n"
-                "When the usage ledger is on, a prior pool is listed first. "
+                "When local trails are enabled, a prior pool is listed first. "
                 "Those rows are ranked by the same hybrid scorer as local search, "
-                "over the widget id, the recorded purpose, the project directory name, "
-                "and the git origin. Pass --no-ledger to skip that read."
+                "over the widget id, trail intent, notes, summary, and project. "
+                "Pass --no-trails to skip that read."
             ),
             "handler": cmd_search,
             "args": [
@@ -4132,42 +4226,97 @@ def _build_cli() -> AgentCLI:
                          "(owner is scoped per-registry)."},
                 {"name": "--local-only", "action": "store_true", "default": False, "dest": "local_only",
                  "help": "Search only the local library; skip all registry calls."},
-                {"name": "--no-ledger", "action": "store_true", "default": False, "dest": "no_ledger",
-                 "help": "Do not score the local usage ledger for this search."},
+                {"name": "--no-trails", "action": "store_true", "default": False, "dest": "no_trails",
+                 "help": "Do not score local trail history for this search."},
             ],
         },
         {
-            "name": "ledger",
-            "help": "List, note, or forget local widget use history",
-            "description": (
-                "Machine-local record of widgets installed or noted on this computer.\n"
-                "The file is not synced and is never sent to a registry.\n\n"
-                "Actions:\n"
-                "  (none)   List recent events, newest first\n"
-                "  list     Same as omitting the action\n"
-                "  note     Record a use: cartograph ledger note <widget_id> --purpose \"...\"\n"
-                "  forget   Drop rows: --widget ID, --project, or --all"
-            ),
-            "handler": cmd_ledger,
+            "name": "trail search",
+            "help": "Search committed trails across all local projects",
+            "handler": cmd_trail_search,
             "args": [
-                {"name": "action", "nargs": "?", "default": None,
-                 "help": "list | note | forget (omit to list)"},
-                {"name": "widget_id", "nargs": "?", "default": None,
-                 "help": "Widget id for note"},
-                {"name": "--purpose", "default": None,
-                 "help": "What the widget was used for (required for note, optional elsewhere)"},
-                {"name": "--version", "default": None,
-                 "help": "Version to record with note"},
-                {"name": "--target", "default": ".",
-                 "help": "Project root (default: .)"},
-                {"name": "--limit", "type": int, "default": 50,
-                 "help": "How many events to list (default: 50)"},
-                {"name": "--widget", "default": None, "dest": "widget_filter",
-                 "help": "Filter list or forget to this widget id"},
-                {"name": "--project", "action": "store_true", "default": False,
-                 "help": "Limit list or forget to the current project"},
-                {"name": "--all", "action": "store_true", "default": False, "dest": "forget_all",
-                 "help": "Forget every event. Required to wipe the file."},
+                {"name": "query", "help": "Search query"},
+                {"name": "--limit", "type": int, "default": 10,
+                 "help": "Maximum trails to return (default: 10)"},
+            ],
+        },
+        {
+            "name": "trail begin",
+            "help": "Start a new trail in this repo",
+            "handler": cmd_trail_begin,
+            "args": [
+                {"name": "intent", "help": "What this trail is building or solving"},
+                {"name": "--from", "default": None, "dest": "from_id",
+                 "help": "Seed initial widgets from an existing committed trail id"},
+            ],
+        },
+        {
+            "name": "trail open",
+            "help": "Open a committed trail or resume a paused walk in this repo",
+            "handler": cmd_trail_open,
+            "args": [
+                {"name": "trail_id", "help": "Trail id to open or resume"},
+                {"name": "--install", "action": "store_true", "default": False,
+                 "help": "Install all missing widgets from the trail immediately"},
+            ],
+        },
+        {
+            "name": "trail install",
+            "help": "Install all missing widgets from the active trail (or given trail id)",
+            "handler": cmd_trail_install,
+            "args": [
+                {"name": "trail_id", "nargs": "?", "default": None,
+                 "help": "Optional trail id (defaults to active trail in this repo)"},
+            ],
+        },
+        {
+            "name": "trail link",
+            "help": "Link a widget (or add a note) in the active trail walk",
+            "handler": cmd_trail_link,
+            "args": [
+                {"name": "widget_id", "help": "Widget id to link"},
+                {"name": "--note", "default": None,
+                 "help": "Optional note describing how the widget is used in this trail"},
+            ],
+        },
+        {
+            "name": "trail unlink",
+            "help": "Stage removal of a widget from the active trail walk",
+            "handler": cmd_trail_unlink,
+            "args": [
+                {"name": "widget_id", "help": "Widget id to unlink"},
+            ],
+        },
+        {
+            "name": "trail status",
+            "help": "Show active trail and paused trails for this repo",
+            "handler": cmd_trail_status,
+            "args": [],
+        },
+        {
+            "name": "trail end",
+            "help": "Commit, fork, pause, or abandon the active trail walk",
+            "handler": cmd_trail_end,
+            "args": [
+                {"name": "--summary", "default": None,
+                 "help": "Summary of what was accomplished in this walk"},
+                {"name": "--fork", "default": None, "dest": "fork_intent",
+                 "help": "Leave original trail untouched and save a new trail with this intent"},
+                {"name": "--pause", "action": "store_true", "default": False,
+                 "help": "Park the active walk with staged edits intact"},
+                {"name": "--abandon", "action": "store_true", "default": False,
+                 "help": "Drop the active walk without mutating committed trails"},
+            ],
+        },
+        {
+            "name": "trail erase",
+            "help": "Delete a specific local trail or wipe all local trails",
+            "handler": cmd_trail_erase,
+            "args": [
+                {"name": "trail_id", "nargs": "?", "default": None,
+                 "help": "Trail id to delete"},
+                {"name": "--all", "action": "store_true", "default": False, "dest": "erase_all",
+                 "help": "Delete all local trails and walks"},
             ],
         },
         {
@@ -4191,9 +4340,6 @@ def _build_cli() -> AgentCLI:
                 {"name": "widget_id"},
                 {"name": "--target", "default": ".", "help": "Project root (default: .)"},
                 {"name": "--version", "default": None},
-                {"name": "--purpose", "default": None,
-                 "help": "What this widget is being used for. Stored only in the local "
-                         "usage ledger. Search matches it with the local hybrid scorer."},
             ],
         },
         {
@@ -4203,9 +4349,6 @@ def _build_cli() -> AgentCLI:
             "args": [
                 {"name": "widget_dir",
                  "help": "Installed widget id, cg/ path, or basename"},
-                {"name": "--purpose", "default": None,
-                 "help": "Override the purpose recorded for this removal. "
-                         "When omitted, the previous purpose for this project is kept."},
             ],
         },
         {
@@ -4216,9 +4359,6 @@ def _build_cli() -> AgentCLI:
                 {"name": "widget_dir",
                  "help": "Installed widget id, cg/ path, or basename"},
                 {"name": "--version", "default": None},
-                {"name": "--purpose", "default": None,
-                 "help": "What the upgraded widget is being used for. "
-                         "When omitted, the previous purpose for this project is kept."},
             ],
         },
         {
