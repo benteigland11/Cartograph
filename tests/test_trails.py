@@ -661,3 +661,155 @@ def test_project_trails_manifest_lifecycle_and_status_closed(tmp_path):
     assert data_b["closed"] == []
     assert data_b["active"] is None
     assert data_b["paused"] == []
+
+
+def test_end_trail_detects_unlinked_used_widgets(tmp_path):
+    proj = tmp_path / "proj-usage"
+    for wid, pkg, mod in (
+        ("infra-http-python", "infra_http_python", "client"),
+        ("data-retry-python", "data_retry_python", "retry"),
+    ):
+        wdir = proj / "cg" / pkg
+        (wdir / "src").mkdir(parents=True)
+        (wdir / "src" / "__init__.py").write_text("", encoding="utf-8")
+        (wdir / "src" / f"{mod}.py").write_text("def run(): pass\n", encoding="utf-8")
+        (wdir / "widget.json").write_text(
+            json.dumps({
+                "meta": {"id": wid, "version": "1.0.0"},
+                "tech_stack": {"language": "python"},
+            }),
+            encoding="utf-8",
+        )
+    (proj / "app.py").write_text(
+        "from cg.infra_http_python.src.client import run\n"
+        "from cg.data_retry_python.src.retry import run as r2\n",
+        encoding="utf-8",
+    )
+
+    started = begin_trail("API sync worker", project_root=str(proj))
+    tid = started["trail"]["id"]
+    link_widget("infra-http-python", project_root=str(proj))
+
+    res = end_trail(summary="initial sync", project_root=str(proj))
+    assert res["status"] == "success"
+    assert res["action"] == "committed"
+    assert [w["widget_id"] for w in res["unlinked_widgets_in_use"]] == ["data-retry-python"]
+    assert res["unlinked_widgets_in_use"][0]["files"] == ["app.py"]
+    assert any("data-retry-python" in w for w in res["warnings"])
+
+    # Linking the second widget clears the unlinked warning on next walk
+    open_trail(tid, project_root=str(proj))
+    link_widget("data-retry-python", project_root=str(proj))
+    res2 = end_trail(summary="linked retry", project_root=str(proj))
+    assert "unlinked_widgets_in_use" not in res2
+    assert res2["warnings"] == []
+
+
+def test_trail_blueprint_graduation_and_candidates_integration(tmp_path):
+    from cartograph.blueprint_candidates import find_blueprint_candidates, format_candidates_table
+
+    proj_1 = tmp_path / "proj-1"
+    proj_2 = tmp_path / "proj-2"
+    proj_1.mkdir()
+    proj_2.mkdir()
+
+    # Walk 1 (proj_1): below threshold
+    s1 = begin_trail("Webhook billing stack", project_root=str(proj_1))
+    tid = s1["trail"]["id"]
+    link_widget("backend-hmac-python", project_root=str(proj_1))
+    link_widget("data-queue-python", project_root=str(proj_1))
+    e1 = end_trail(project_root=str(proj_1))
+    assert "blueprint_candidate" not in e1
+
+    # Walk 2 (proj_2): 2 walks, 2 projects -> still below min 3 walks
+    open_trail(tid, project_root=str(proj_2))
+    link_widget("backend-hmac-python", note="reused", project_root=str(proj_2))
+    e2 = end_trail(project_root=str(proj_2))
+    assert "blueprint_candidate" not in e2
+
+    # Walk 3 (proj_1): 3 walks across 2 projects with 2 widgets -> graduates!
+    open_trail(tid, project_root=str(proj_1))
+    link_widget("data-queue-python", note="third walk", project_root=str(proj_1))
+    e3 = end_trail(project_root=str(proj_1))
+    assert "blueprint_candidate" in e3
+    grad = e3["blueprint_candidate"]
+    assert grad["trail_id"] == tid
+    assert grad["walk_count"] == 3
+    assert grad["project_count"] == 2
+    assert grad["widgets"] == ["backend-hmac-python", "data-queue-python"]
+
+    # find_blueprint_candidates surfaces trail_candidates and formats them
+    cand_res = find_blueprint_candidates(str(proj_1), language="python")
+    assert len(cand_res["trail_candidates"]) == 1
+    assert cand_res["trail_candidates"][0]["trail_id"] == tid
+    table = format_candidates_table(cand_res)
+    assert "Trail-based blueprint candidates" in table
+    assert tid in table
+
+    # Installing a blueprint that covers both widgets suppresses the suggestion
+    bp_dir = proj_1 / "cg" / "bp_webhook_billing_python"
+    bp_dir.mkdir(parents=True)
+    (bp_dir / "blueprint.json").write_text(
+        json.dumps({
+            "id": "bp-webhook-billing-python",
+            "language": "python",
+            "dependencies": [
+                {"id": "backend-hmac-python"},
+                {"id": "data-queue-python"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    cand_res_after = find_blueprint_candidates(str(proj_1), language="python")
+    assert cand_res_after["trail_candidates"] == []
+
+
+def test_hydrate_closed_trails_from_project_manifest_on_fresh_machine(tmp_path, monkeypatch):
+    proj = tmp_path / "cloned-repo"
+    (proj / ".cartograph").mkdir(parents=True)
+    manifest_payload = {
+        "schema_version": 1,
+        "active": None,
+        "paused": [],
+        "closed": [
+            {
+                "id": "oauth-refresh-flow-ab12",
+                "intent": "OAuth login with refresh tokens",
+                "walk_count": 2,
+                "widgets": [
+                    {
+                        "widget_id": "security-jwt-python",
+                        "version": "1.2.0",
+                        "note": "sign tokens",
+                        "added_at": "2026-12-01T00:00:00Z",
+                        "last_action": "install",
+                    },
+                ],
+                "summary": "working OAuth refresh flow",
+                "forked_from": None,
+                "closed_at": "2026-12-02T00:00:00Z",
+            },
+        ],
+    }
+    (proj / ".cartograph" / "trails.json").write_text(
+        json.dumps(manifest_payload, indent=2),
+        encoding="utf-8",
+    )
+
+    # Point CARTOGRAPH_TRAILS at a brand-new empty store (fresh machine)
+    fresh_store = tmp_path / "fresh-machine-trails"
+    monkeypatch.setenv("CARTOGRAPH_TRAILS", str(fresh_store))
+
+    found = search_trails("OAuth refresh", project_root=str(proj))
+    assert found["status"] == "success"
+    assert found["count"] == 1
+    assert found["trails"][0]["id"] == "oauth-refresh-flow-ab12"
+    assert found["trails"][0]["walk_count"] == 2
+
+    st = trail_status(project_root=str(proj))
+    assert [c["id"] for c in st["closed"]] == ["oauth-refresh-flow-ab12"]
+
+    opened = open_trail("oauth-refresh-flow-ab12", project_root=str(proj))
+    assert opened["status"] == "success"
+    assert opened["trail"]["id"] == "oauth-refresh-flow-ab12"
+    assert [w["widget_id"] for w in opened["widgets"]] == ["security-jwt-python"]

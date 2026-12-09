@@ -651,7 +651,7 @@ def _auto_link_trail(result, *, action, widget_token, project_root, version=None
         from .blueprints import is_blueprint_id
         from .engine import normalize_widget_id
         from .trails import auto_link_if_active, parse_widget_token
-        wid = result.get("widget_id") or result.get("id") or widget_token or ""
+        wid = result.get("widget_id") or result.get("item_id") or result.get("id") or widget_token or ""
         canonical, parsed_owner = parse_widget_token(str(wid))
         if not canonical or is_blueprint_id(normalize_widget_id(canonical)):
             return result
@@ -1076,7 +1076,7 @@ def cmd_create(args):
     result = _auto_link_trail(
         result,
         action="create",
-        widget_token=result.get("widget_id") or args.widget_id,
+        widget_token=result.get("item_id") or result.get("widget_id") or args.widget_id,
         project_root=target_abs,
     )
     out(result)
