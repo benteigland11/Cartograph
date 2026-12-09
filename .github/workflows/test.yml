@@ -72,7 +72,7 @@ jobs:
               - 'tests/test_blueprint_languages.py'
               - 'tests/test_contamination.py'
               - 'tests/test_language_engines.py'
-              - '.github/workflows/**'
+              - '.github/workflows/test.yml'
             systemverilog:
               - 'src/cartograph/languages/systemverilog.py'
             angular:
@@ -157,6 +157,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
+        # GitHub caps concurrent macOS runners at 5; engines already runs
+        # macos-latest on Python 3.12, and Linux/Windows cover all 3 versions.
+        exclude:
+          - os: macos-latest
+            python-version: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Docs-only change, skipping tests
@@ -193,10 +198,10 @@ jobs:
         if: needs.changes.outputs.full_install == 'true' || needs.changes.outputs.code == 'true'
         run: pytest -n auto --dist loadscope --tb=short -q -m "not (blender or kicad or rust or go or java or csharp or lean or angular or flutter or php or systemverilog or spice or terraform or gdscript)"
 
-  # External-toolchain language engines sharded into 4 parallel groups across
+  # External-toolchain language engines sharded into 3 parallel groups across
   # all 3 OSes on Python 3.12 (external toolchains are invoked via subprocess
   # and do not vary across Python 3.11/3.12/3.13). Together with core-python,
-  # the union covers 100% of collected tests.
+  # the union covers 100% of collected tests while keeping peak macOS jobs at 5.
   engines:
     name: Engines (${{ matrix.shard }}, ${{ matrix.os }})
     needs: [changes]
@@ -204,7 +209,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        shard: [cad, compiled, web-mobile, hdl-iac-sim]
+        shard: [cad-hdl, compiled, web-mobile]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Determine active engines for shard
@@ -230,10 +235,9 @@ jobs:
           CHG_gdscript: ${{ needs.changes.outputs.gdscript }}
         run: |
           case "$SHARD" in
-            cad)         engines="blender kicad" ;;
-            compiled)    engines="rust go java csharp lean" ;;
-            web-mobile)  engines="angular flutter php" ;;
-            hdl-iac-sim) engines="systemverilog spice terraform gdscript" ;;
+            cad-hdl)    engines="blender kicad systemverilog spice terraform gdscript" ;;
+            compiled)   engines="rust go java csharp lean" ;;
+            web-mobile) engines="angular flutter php" ;;
             *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
           esac
 
