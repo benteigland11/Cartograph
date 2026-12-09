@@ -566,3 +566,98 @@ def test_cli_checkin_autolinks_active_trail(tmp_path, monkeypatch, capsys):
     st = trail_status(project_root=str(repo))
     assert [w["widget_id"] for w in st["active"]["staged_links"]] == ["json-parser"]
     assert st["active"]["staged_links"][0]["version"] == "1.0.1"
+
+
+def test_project_trails_manifest_lifecycle_and_status_closed(tmp_path):
+    from cartograph.trails import project_trails_path
+
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    manifest_a = proj_a / ".cartograph" / "trails.json"
+    manifest_b = proj_b / ".cartograph" / "trails.json"
+    assert not manifest_a.exists()
+
+    # Before any trail, trail_status reports empty closed list and no project_file
+    st0 = trail_status(project_root=str(proj_a))
+    assert st0["active"] is None
+    assert st0["paused"] == []
+    assert st0["closed"] == []
+    assert st0["project_file"] is None
+
+    # Begin writes .cartograph/trails.json with active trail
+    started = begin_trail("Webhook ingestion", project_root=str(proj_a))
+    tid = started["trail"]["id"]
+    assert manifest_a.is_file()
+    data = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 1
+    assert data["active"]["id"] == tid
+    assert data["paused"] == []
+    assert data["closed"] == []
+
+    # Link updates staged widgets in manifest
+    link_widget("backend-hmac-python", note="verify signatures", project_root=str(proj_a))
+    link_widget("data-retry-python", project_root=str(proj_a))
+    unlink_widget("data-retry-python", project_root=str(proj_a))
+    data = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert [w["widget_id"] for w in data["active"]["widgets"]] == ["backend-hmac-python"]
+
+    # Pause moves trail from active to paused
+    end_trail(pause=True, project_root=str(proj_a))
+    data = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert data["active"] is None
+    assert [w["id"] for w in data["paused"]] == [tid]
+    assert data["closed"] == []
+
+    # Resume and commit moves trail from active to closed
+    open_trail(tid, project_root=str(proj_a))
+    end_trail(summary="shipped webhook handler", project_root=str(proj_a))
+    data = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert data["active"] is None
+    assert data["paused"] == []
+    assert len(data["closed"]) == 1
+    assert data["closed"][0]["id"] == tid
+    assert data["closed"][0]["summary"] == "shipped webhook handler"
+    assert [w["widget_id"] for w in data["closed"][0]["widgets"]] == ["backend-hmac-python"]
+    assert data["closed"][0]["closed_at"]
+
+    # trail_status mirrors closed list and reports project_file
+    st_a = trail_status(project_root=str(proj_a))
+    assert st_a["project_file"] == project_trails_path(str(proj_a))
+    assert [c["id"] for c in st_a["closed"]] == [tid]
+
+    # Project B does not see Project A's closed trails until Project B walks one
+    st_b = trail_status(project_root=str(proj_b))
+    assert st_b["closed"] == []
+    assert not manifest_b.exists()
+
+    # Project B opens and forks the trail
+    open_trail(tid, project_root=str(proj_b))
+    link_widget("data-queue-python", project_root=str(proj_b))
+    forked = end_trail(fork_intent="Queued webhook pipeline", project_root=str(proj_b))
+    fork_id = forked["trail"]["id"]
+    data_b = json.loads(manifest_b.read_text(encoding="utf-8"))
+    assert data_b["active"] is None
+    assert [c["id"] for c in data_b["closed"]] == [fork_id]
+    assert data_b["closed"][0]["forked_from"] == tid
+
+    # Project A open + abandon clears active without duplicating closed
+    open_trail(tid, project_root=str(proj_a))
+    end_trail(abandon=True, project_root=str(proj_a))
+    data_a = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert data_a["active"] is None
+    assert [c["id"] for c in data_a["closed"]] == [tid]
+
+    # Erase refreshes existing project manifest
+    erase_trails(trail_id=tid, project_root=str(proj_a))
+    data_a = json.loads(manifest_a.read_text(encoding="utf-8"))
+    assert data_a["closed"] == []
+
+    # Erase --all clears Project B's manifest too when invoked from Project B
+    erase_trails(everything=True, project_root=str(proj_b))
+    data_b = json.loads(manifest_b.read_text(encoding="utf-8"))
+    assert data_b["closed"] == []
+    assert data_b["active"] is None
+    assert data_b["paused"] == []

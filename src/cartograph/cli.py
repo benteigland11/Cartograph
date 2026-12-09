@@ -992,6 +992,7 @@ def cmd_trail_erase(args):
     result = erase_trails(
         trail_id=getattr(args, "trail_id", None),
         everything=bool(getattr(args, "erase_all", False)),
+        project_root=os.getcwd(),
     )
     if "error" in result:
         err(result)
