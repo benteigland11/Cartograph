@@ -16,25 +16,50 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # Do not restore pip's on-disk cache. `pip cache dir` includes the
+      # HTTP cache of PyPI simple-index responses, and setup-python's
+      # restore key omits the dependency-file hash, so an older index
+      # page can come back. This job has to see the release just uploaded.
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-          cache: 'pip'
-          cache-dependency-path: pyproject.toml
 
       - name: Install from PyPI (with retry)
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
-          echo "Waiting for cartograph-cli==$VERSION on PyPI..."
-          for i in $(seq 1 30); do
-            if pip install "cartograph-cli==$VERSION" 2>&1; then
-              echo "Installed cartograph-cli==$VERSION"
+          set -euo pipefail
+          ref="${GITHUB_REF-}"
+          VERSION="${ref#refs/tags/v}"
+          echo "GITHUB_REF=${ref}"
+          echo "VERSION=${VERSION}"
+          # Release tags are vX.Y.Z (refs/tags/v0.8.1 -> 0.8.1). A branch
+          # ref or an empty ref fails in this step with the message below.
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "VERSION '${VERSION}' is empty or not an X.Y.Z tag (GITHUB_REF='${ref}')." >&2
+            exit 1
+          fi
+          # PyPI serves /simple/ with Cache-Control: max-age=600. The first
+          # fetch often lands before the new file is on that page. pip then
+          # reuses the cached page for 10 minutes, so a shorter retry loop
+          # keeps reporting the previous release. --no-cache-dir forces a
+          # new fetch every attempt. 36 attempts, 20s apart, waits about 12
+          # minutes (past that max-age) and then fails for good.
+          attempts=36
+          pause=20
+          echo "Waiting for cartograph-cli==${VERSION} on PyPI (${attempts} attempts, ${pause}s apart, pip cache disabled)..."
+          for i in $(seq 1 "$attempts"); do
+            if log=$(pip install --no-cache-dir "cartograph-cli==${VERSION}" 2>&1); then
+              printf '%s\n' "$log"
+              echo "Installed cartograph-cli==${VERSION} on attempt ${i}/${attempts}"
               exit 0
             fi
-            echo "Attempt $i/30 - not yet available, waiting 10s..."
-            sleep 10
+            echo "Attempt ${i}/${attempts} failed:"
+            printf '%s\n' "$log"
+            if [[ "$i" -lt "$attempts" ]]; then
+              echo "Not yet available, waiting ${pause}s..."
+              sleep "$pause"
+            fi
           done
-          echo "Failed to install cartograph-cli==$VERSION after 30 attempts"
+          echo "Failed to install cartograph-cli==${VERSION} after ${attempts} attempts" >&2
           exit 1
 
       - name: cartograph --help
