@@ -64,6 +64,12 @@ def trails_store_paths() -> tuple[str, str, str]:
     )
 
 
+def project_trails_path(project_root: str = ".") -> str:
+    """Return the project-local trail manifest path ``<project_root>/.cartograph/trails.json``."""
+    root = os.path.realpath(os.path.abspath(project_root))
+    return os.path.join(root, ".cartograph", "trails.json")
+
+
 def trails_enabled() -> bool:
     """Return whether trails recording and search reads are enabled."""
     from .config import get_value
@@ -338,6 +344,7 @@ def begin_trail(
         }
         walks["active"][project_key] = walk
         _write_walks(walks_path, walks)
+        _sync_project_trails_file(project_root, project_key, walks, committed)
 
         similar_hits = _score_trails(clean_intent, committed)
         similar_hits.sort(key=lambda item: item[1], reverse=True)
@@ -401,6 +408,12 @@ def open_trail(
                 walks["paused"].pop(project_key, None)
             walks["active"][project_key] = walk
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(
+                project_root,
+                project_key,
+                walks,
+                _read_committed_trails(trails_path),
+            )
             resumed = True
         else:
             committed = _read_committed_trails(trails_path)
@@ -427,6 +440,7 @@ def open_trail(
             }
             walks["active"][project_key] = walk
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(project_root, project_key, walks, committed)
 
     effective = _effective_widgets(walk)
     annotated = annotate_trail_widgets(
@@ -518,7 +532,7 @@ def link_widget(
 
     identity = project_identity(project_root)
     project_key = identity["project_key"]
-    _trails_path, walks_path, lock_path = trails_store_paths()
+    trails_path, walks_path, lock_path = trails_store_paths()
 
     with _store_lock(lock_path):
         walks = _read_walks(walks_path)
@@ -568,6 +582,12 @@ def link_widget(
 
         active["updated_at"] = now
         _write_walks(walks_path, walks)
+        _sync_project_trails_file(
+            project_root,
+            project_key,
+            walks,
+            _read_committed_trails(trails_path),
+        )
 
     return {
         "status": "success",
@@ -640,7 +660,7 @@ def unlink_widget(
 
     identity = project_identity(project_root)
     project_key = identity["project_key"]
-    _trails_path, walks_path, lock_path = trails_store_paths()
+    trails_path, walks_path, lock_path = trails_store_paths()
 
     with _store_lock(lock_path):
         walks = _read_walks(walks_path)
@@ -664,6 +684,12 @@ def unlink_widget(
             staged_unlinks.append(canonical)
         active["updated_at"] = _now_text()
         _write_walks(walks_path, walks)
+        _sync_project_trails_file(
+            project_root,
+            project_key,
+            walks,
+            _read_committed_trails(trails_path),
+        )
 
     return {
         "status": "success",
@@ -674,21 +700,26 @@ def unlink_widget(
 
 
 def trail_status(*, project_root: str = ".") -> dict:
-    """Show active trail and any paused trails for ``project_root``."""
+    """Show active, paused, and closed trails for ``project_root``."""
     identity = project_identity(project_root)
     project_key = identity["project_key"]
-    _trails_path, walks_path, lock_path = trails_store_paths()
+    trails_path, walks_path, lock_path = trails_store_paths()
 
     with _store_lock(lock_path):
         walks = _read_walks(walks_path)
+        committed = _read_committed_trails(trails_path)
         active = walks["active"].get(project_key)
         paused = walks["paused"].get(project_key, [])
+        closed = _closed_trails_for_project(committed, project_key)
 
+    manifest = project_trails_path(project_root)
     return {
         "status": "success",
         "enabled": trails_enabled(),
         "active": _format_walk_view(active) if active is not None else None,
         "paused": [_format_walk_view(w, include_paused_at=True) for w in paused],
+        "closed": closed,
+        "project_file": manifest if os.path.isfile(manifest) else None,
     }
 
 
@@ -732,6 +763,12 @@ def end_trail(
             tid = active["id"]
             del walks["active"][project_key]
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(
+                project_root,
+                project_key,
+                walks,
+                _read_committed_trails(trails_path),
+            )
             return {
                 "status": "success",
                 "action": "abandoned",
@@ -748,6 +785,12 @@ def end_trail(
             paused_list[:] = [w for w in paused_list if w.get("id") != tid]
             paused_list.append(walk)
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(
+                project_root,
+                project_key,
+                walks,
+                _read_committed_trails(trails_path),
+            )
             return {
                 "status": "success",
                 "action": "paused",
@@ -775,6 +818,7 @@ def end_trail(
             if not effective:
                 del walks["active"][project_key]
                 _write_walks(walks_path, walks)
+                _sync_project_trails_file(project_root, project_key, walks, committed)
                 return {
                     "status": "success",
                     "action": "dropped",
@@ -806,6 +850,12 @@ def end_trail(
             _upsert_committed_trail(trails_path, new_trail)
             del walks["active"][project_key]
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(
+                project_root,
+                project_key,
+                walks,
+                _read_committed_trails(trails_path),
+            )
             return {
                 "status": "success",
                 "action": "forked",
@@ -819,6 +869,7 @@ def end_trail(
         if active.get("is_new") and not effective:
             del walks["active"][project_key]
             _write_walks(walks_path, walks)
+            _sync_project_trails_file(project_root, project_key, walks, committed)
             return {
                 "status": "success",
                 "action": "dropped",
@@ -860,6 +911,12 @@ def end_trail(
         _upsert_committed_trail(trails_path, saved_trail)
         del walks["active"][project_key]
         _write_walks(walks_path, walks)
+        _sync_project_trails_file(
+            project_root,
+            project_key,
+            walks,
+            _read_committed_trails(trails_path),
+        )
 
     return {
         "status": "success",
@@ -869,7 +926,12 @@ def end_trail(
     }
 
 
-def erase_trails(*, trail_id: str | None = None, everything: bool = False) -> dict:
+def erase_trails(
+    *,
+    trail_id: str | None = None,
+    everything: bool = False,
+    project_root: str | None = None,
+) -> dict:
     """Delete a specific trail or wipe all local trails."""
     if everything and trail_id:
         return {"error": "Pass either <id> or --all, not both."}
@@ -885,8 +947,18 @@ def erase_trails(*, trail_id: str | None = None, everything: bool = False) -> di
                 res = forget(trails_path, everything=True)
                 removed += res["removed"]
             removed_walks = len(walks["active"]) + sum(len(v) for v in walks["paused"].values())
+            empty_walks = {"active": {}, "paused": {}}
             if removed_walks or os.path.isfile(walks_path):
-                _write_walks(walks_path, {"active": {}, "paused": {}})
+                _write_walks(walks_path, empty_walks)
+            if project_root:
+                identity = project_identity(project_root)
+                _sync_project_trails_file(
+                    project_root,
+                    identity["project_key"],
+                    empty_walks,
+                    [],
+                    create_if_missing=False,
+                )
             return {"status": "success", "removed": removed, "kept": 0}
 
         tid = trail_id.strip()
@@ -914,6 +986,15 @@ def erase_trails(*, trail_id: str | None = None, everything: bool = False) -> di
 
         if removed == 0 and walk_removed == 0:
             return {"error": f"Trail '{tid}' not found."}
+        if project_root:
+            identity = project_identity(project_root)
+            _sync_project_trails_file(
+                project_root,
+                identity["project_key"],
+                walks,
+                _read_committed_trails(trails_path),
+                create_if_missing=False,
+            )
         return {"status": "success", "removed": removed + walk_removed, "kept": kept}
 
 
@@ -1146,6 +1227,79 @@ def _write_walks(walks_path: str, data: dict) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp_name, walks_path)
         tmp_name = ""
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _closed_trails_for_project(committed: list[dict], project_key: str) -> list[dict]:
+    """Return committed trails walked in ``project_key``, newest first."""
+    rows: list[dict] = []
+    for trail in committed:
+        projects = trail.get("projects") or []
+        match = next(
+            (p for p in projects if isinstance(p, dict) and p.get("project_key") == project_key),
+            None,
+        )
+        if match is None:
+            continue
+        closed_at = match.get("last_walked_at") or trail.get("updated_at")
+        rows.append({
+            "id": trail.get("id"),
+            "intent": trail.get("intent"),
+            "walk_count": int(trail.get("walk_count") or 0),
+            "widgets": [_format_widget_public(w) for w in trail.get("widgets") or []],
+            "summary": trail.get("summary"),
+            "forked_from": trail.get("forked_from"),
+            "closed_at": closed_at,
+        })
+    rows.sort(key=lambda r: (r.get("closed_at") or "", r.get("id") or ""), reverse=True)
+    return rows
+
+
+def _sync_project_trails_file(
+    project_root: str,
+    project_key: str,
+    walks: dict,
+    committed: list[dict],
+    *,
+    create_if_missing: bool = True,
+) -> str | None:
+    """Write ``<project_root>/.cartograph/trails.json`` atomically.
+
+    Never raises on filesystem errors (e.g. read-only project directory).
+    """
+    if not trails_enabled():
+        return None
+    manifest_path = project_trails_path(project_root)
+    if not create_if_missing and not os.path.isfile(manifest_path):
+        return None
+    active = walks["active"].get(project_key)
+    paused = walks["paused"].get(project_key, [])
+    payload = {
+        "schema_version": 1,
+        "active": _format_walk_view(active) if active is not None else None,
+        "paused": [_format_walk_view(w, include_paused_at=True) for w in paused],
+        "closed": _closed_trails_for_project(committed, project_key),
+    }
+    parent = os.path.dirname(manifest_path)
+    tmp_name = ""
+    try:
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".trails-", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, manifest_path)
+        tmp_name = ""
+        return manifest_path
+    except OSError:
+        return None
     finally:
         if tmp_name:
             try:
