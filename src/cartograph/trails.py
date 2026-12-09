@@ -810,13 +810,29 @@ def end_trail(
         effective = _effective_widgets(active)
         had_edits = bool(active.get("staged_links") or active.get("staged_unlinks"))
         effective_ids = {w["widget_id"] for w in effective if w.get("widget_id")}
-        unlinked_used = _detect_unlinked_used_widgets(project_root, effective_ids, _prefixes())
+        prior_project_widgets = {
+            w["widget_id"]
+            for t in _read_committed_trails(trails_path)
+            if any(
+                isinstance(p, dict) and p.get("project_key") == project_key
+                for p in (t.get("projects") or [])
+            )
+            for w in (t.get("widgets") or [])
+            if isinstance(w, dict) and w.get("widget_id")
+        }
+        unlinked_used = _detect_unlinked_used_widgets(
+            project_root,
+            effective_ids,
+            _prefixes(),
+            prior_project_widgets=prior_project_widgets,
+        )
         warnings: list[str] = []
         if unlinked_used:
             ids_text = ", ".join(item["widget_id"] for item in unlinked_used)
             warnings.append(
                 f"Detected installed widget(s) imported in project code but not linked to this trail: "
-                f"{ids_text}. Run 'cartograph trail link <widget_id>' if they were part of this work."
+                f"{ids_text}. Reopen with 'cartograph trail open {active['id']}' and run "
+                f"'cartograph trail link <widget_id>' if they were part of this work."
             )
         elif not had_edits:
             warnings.append(
@@ -1455,6 +1471,8 @@ def _detect_unlinked_used_widgets(
     project_root: str,
     linked_widget_ids: set[str],
     prefixes: list[str],
+    *,
+    prior_project_widgets: set[str] | None = None,
 ) -> list[dict]:
     """Find installed widgets imported in project glue code but not linked to the active trail."""
     try:
@@ -1466,6 +1484,7 @@ def _detect_unlinked_used_widgets(
         return []
 
     dirty_files = _git_changed_files(project_root)
+    scoped_to_dirty = False
     if dirty_files:
         dirty_refs = [
             r for r in refs
@@ -1473,13 +1492,17 @@ def _detect_unlinked_used_widgets(
         ]
         if dirty_refs:
             refs = dirty_refs
+            scoped_to_dirty = True
 
+    prior_set = prior_project_widgets or set()
     by_widget: dict[str, set[str]] = {}
     for ref in refs:
         wid = ref.get("widget_id")
         if not wid:
             continue
         if any(_same_widget(linked, wid, prefixes) for linked in linked_widget_ids):
+            continue
+        if not scoped_to_dirty and any(_same_widget(prev, wid, prefixes) for prev in prior_set):
             continue
         fpath = (ref.get("file") or "").replace("\\", "/")
         by_widget.setdefault(wid, set()).add(fpath)
