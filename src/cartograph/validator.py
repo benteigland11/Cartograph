@@ -194,25 +194,18 @@ def _validate_item(carto, path):
 
     contam_warnings = []
 
-    # 6c. Hydrate canonical library_notes (warn on drift, restore in place).
-    # library_notes is managed by Cartograph - agents should not edit it. We
-    # restore here at validate time so drift is surfaced during the dev loop,
-    # not silently fixed at checkin.
+    # 6c. Strip legacy library_notes from widget.json.
+    # Guidance lives in the instruction layer and `cartograph notes`, not
+    # duplicated inside every widget manifest (where it pollutes filesystem
+    # grep/discovery across Widget_Library).
     try:
-        from .scaffolding import _library_notes as _canonical_library_notes
-        canonical_notes = _canonical_library_notes(language, domain)
-        current_notes = data.get("library_notes")
-        if current_notes != canonical_notes:
-            data["library_notes"] = canonical_notes
+        if "library_notes" in data:
+            data.pop("library_notes", None)
             with open(manifest_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            contam_warnings.append(
-                "library_notes drifted from canonical and was restored. "
-                "Agents should not edit it."
-            )
-            check("library_notes hydrated from canonical", True)
+            check("library_notes stripped from widget.json", True)
     except Exception as e:
-        log.debug("library_notes hydration skipped: %s", e)
+        log.debug("library_notes strip skipped: %s", e)
 
     try:
         # 7b. src/__init__.py imports cleanly (Python only)

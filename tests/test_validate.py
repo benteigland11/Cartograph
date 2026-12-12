@@ -62,38 +62,35 @@ def test_validate_invalid_domain(carto, tmp_path):
     assert "domain" in result.get("message", "").lower()
 
 
-def test_validate_hydrates_drifted_library_notes(carto, fixture_library, tmp_path):
-    """library_notes drift is restored at validate time with a warning."""
+def test_validate_strips_legacy_library_notes(carto, fixture_library, tmp_path):
+    """Legacy library_notes in widget.json are stripped at validate time."""
     src_widget = os.path.join(fixture_library, "http-client")
     widget_dir = tmp_path / "http-client-tampered"
     shutil.copytree(src_widget, widget_dir)
 
     manifest_path = widget_dir / "widget.json"
-    with open(manifest_path) as f:
+    with open(manifest_path, encoding="utf-8") as f:
         data = json.load(f)
     data["meta"]["id"] = "http-client-tampered"
     data["meta"]["name"] = "Tampered"
     data["library_notes"] = {"general": "AGENT-EDIT", "domain": "AGENT-EDIT"}
-    with open(manifest_path, "w") as f:
+    with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
     # Perturb src so the duplicate-implementation check passes
     for fname in os.listdir(widget_dir / "src"):
         if fname.endswith(".py"):
             p = widget_dir / "src" / fname
-            p.write_text(p.read_text() + "\n# perturb\n")
+            p.write_text(p.read_text(encoding="utf-8") + "\n# perturb\n", encoding="utf-8")
             break
 
     result = carto.validate_item(str(widget_dir))
     assert result.get("status") == "success", result
-    warnings = result.get("warnings", [])
-    assert any("library_notes drifted" in w for w in warnings), warnings
 
-    # Canonical notes restored on disk
-    with open(manifest_path) as f:
+    # library_notes stripped from disk
+    with open(manifest_path, encoding="utf-8") as f:
         post = json.load(f)
-    assert post["library_notes"].get("general", "").startswith("Single responsibility")
-    assert post["library_notes"]["domain"] != "AGENT-EDIT"
+    assert "library_notes" not in post
 
 
 def test_validate_duplicate_implementation_fails(carto, fixture_library, tmp_path):
@@ -199,24 +196,24 @@ def test_validate_widget_with_dependency(carto, tmp_path):
     assert result["status"] == "success", f"Validation failed: {result}"
 
 
-def test_validate_restores_deleted_library_notes(carto, fixture_library, tmp_path):
-    """library_notes removed from widget.json come back: edits to them never survive a validate."""
+def test_validate_keeps_manifest_clean_without_library_notes(carto, fixture_library, tmp_path):
+    """widget.json without library_notes validates cleanly and stays free of library_notes."""
     widget_dir = tmp_path / "http-client-no-notes"
     shutil.copytree(os.path.join(fixture_library, "http-client"), widget_dir)
     manifest_path = widget_dir / "widget.json"
-    data = json.loads(manifest_path.read_text())
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
     data["meta"]["id"] = "http-client-no-notes"
     data.pop("library_notes", None)
-    manifest_path.write_text(json.dumps(data))
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
     for fname in os.listdir(widget_dir / "src"):
         if fname.endswith(".py"):
             p = widget_dir / "src" / fname
-            p.write_text(p.read_text() + "\n# perturb\n")
+            p.write_text(p.read_text(encoding="utf-8") + "\n# perturb\n", encoding="utf-8")
             break
     result = carto.validate_item(str(widget_dir))
     assert result.get("status") == "success", result
-    post = json.loads(manifest_path.read_text())
-    assert post["library_notes"]["general"].startswith("Single responsibility")
+    post = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "library_notes" not in post
 
 
 def test_validate_fails_if_stamp_write_fails(carto, fixture_library, tmp_path):

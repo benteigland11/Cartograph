@@ -209,47 +209,46 @@ def test_checkin_override_reason_in_changelog(carto_tmp, installed_widget):
 
 
 # ---------------------------------------------------------------------------
-# library_notes stamped at create and restored on checkin
+# library_notes returned on create, stripped from widget.json on checkin
 # ---------------------------------------------------------------------------
 
-def test_create_stamps_library_notes(carto_tmp, tmp_path):
+def test_create_returns_library_notes_without_writing_to_manifest(carto_tmp, tmp_path):
     target = str(tmp_path)
     result = carto_tmp.create("new-widget", language="python", name="New Widget",
                                domain="backend", tags=[], target_dir=target)
     assert result["status"] == "success"
-    with open(os.path.join(result["path"], "widget.json")) as f:
-        data = json.load(f)
-    notes = data.get("library_notes", {})
-    assert notes.get("general"), "general notes should be stamped"
-    assert notes.get("language"), "language notes should be stamped"
+    notes = result.get("library_notes", {})
+    assert notes.get("general"), "general notes should be returned by create"
+    assert notes.get("language"), "language notes should be returned by create"
     assert "pytest" in notes["language"]
+    with open(os.path.join(result["path"], "widget.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    assert "library_notes" not in data
 
 
-def test_checkin_restores_library_notes_if_edited(carto_tmp, modified_widget):
-    # Agent tampers with library_notes in the installed copy
+def test_checkin_strips_legacy_library_notes(carto_tmp, modified_widget):
+    # Legacy library_notes present in working copy
     manifest_path = os.path.join(modified_widget, "widget.json")
-    with open(manifest_path) as f:
+    with open(manifest_path, encoding="utf-8") as f:
         data = json.load(f)
     data["library_notes"] = {"general": "do whatever", "language": "anything goes"}
-    with open(manifest_path, "w") as f:
+    with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(data, f)
 
-    carto_tmp.checkin(modified_widget, reason="Tampered notes test")
+    carto_tmp.checkin(modified_widget, reason="Strip legacy notes test")
 
-    # Library copy should have canonical notes, not the tampered ones
+    # Library copy should not contain library_notes
     widget = next(w for w in carto_tmp.widgets if w["id"] == "http-client")
-    with open(os.path.join(widget["path"], "widget.json")) as f:
+    with open(os.path.join(widget["path"], "widget.json"), encoding="utf-8") as f:
         lib_data = json.load(f)
-    notes = lib_data.get("library_notes", {})
-    assert notes.get("general") != "do whatever"
-    assert "pytest" in notes.get("language", "")
+    assert "library_notes" not in lib_data
 
 
-def test_checkin_fails_if_library_notes_restore_fails(carto_tmp, modified_widget):
-    with patch("cartograph.checkin._canonical_library_notes", side_effect=RuntimeError("boom")):
-        result = carto_tmp.checkin(modified_widget, reason="library notes strictness")
+def test_checkin_fails_if_library_notes_strip_fails(carto_tmp, modified_widget):
+    with patch("cartograph.checkin._strip_library_notes", side_effect=RuntimeError("boom")):
+        result = carto_tmp.checkin(modified_widget, reason="sanitize strictness")
     assert result["status"] == "error"
-    assert "boom" in result["message"].lower() or "invalid" in result["message"].lower()
+    assert "boom" in result["message"].lower() or "sanitize" in result["message"].lower()
 
 
 # ---------------------------------------------------------------------------

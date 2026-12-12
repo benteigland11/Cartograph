@@ -160,6 +160,10 @@ def _resolve_library_path() -> str:
 
 
 LIBRARY_PATH = _resolve_library_path()
+DEPARTMENTS_PATH = os.environ.get(
+    "CARTOGRAPH_DEPARTMENTS_PATH",
+    os.path.join(_user_data_dir(), "Departments"),
+)
 
 CARTOGRAPH_DIR = os.path.join(_user_data_dir(), ".state")
 INSTALL_STATS_PATH = os.path.join(CARTOGRAPH_DIR, "stats.json")

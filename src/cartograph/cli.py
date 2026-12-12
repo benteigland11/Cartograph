@@ -674,21 +674,136 @@ def _auto_link_trail(result, *, action, widget_token, project_root, version=None
 
 
 def cmd_install(args):
-    result = _carto().install(
-        widget_id=args.widget_id,
-        target_dir=os.path.abspath(args.target),
-        version=args.version,
-    )
-    if result.get("status") == "error" or "error" in result:
-        err(result)
-    result = _auto_link_trail(
-        result,
-        action="install",
-        widget_token=args.widget_id,
-        project_root=os.path.abspath(args.target),
-    )
+    target_abs = os.path.abspath(args.target)
+    raw_ids = args.widget_id
+    widget_ids = raw_ids if isinstance(raw_ids, list) else [raw_ids]
+
+    if len(widget_ids) > 1 and args.version:
+        err({
+            "status": "error",
+            "message": "--version can only be used when installing a single widget.",
+        })
+
+    if len(widget_ids) == 1:
+        wid = widget_ids[0]
+        result = _carto().install(
+            widget_id=wid,
+            target_dir=target_abs,
+            version=args.version,
+        )
+        if result.get("status") == "error" or "error" in result:
+            err(result)
+        try:
+            from .engine import DEPARTMENTS_PATH, LIBRARY_PATH
+            from .project_link import ensure_project_library_link
+            ensure_project_library_link(target_abs, LIBRARY_PATH, DEPARTMENTS_PATH)
+        except OSError:
+            pass
+        result = _auto_link_trail(
+            result,
+            action="install",
+            widget_token=wid,
+            project_root=target_abs,
+        )
+        out(result)
+        _cloud_install_note(result)
+        return
+
+    carto = _carto()
+    results = []
+    installed = []
+    failed = []
+    for wid in widget_ids:
+        res = carto.install(widget_id=wid, target_dir=target_abs, version=None)
+        if res.get("status") == "error" or "error" in res:
+            failed.append(wid)
+            results.append({"widget_id": wid, **res})
+        else:
+            res = _auto_link_trail(
+                res,
+                action="install",
+                widget_token=wid,
+                project_root=target_abs,
+            )
+            installed.append(wid)
+            results.append({"widget_id": wid, **res})
+
+    if installed:
+        try:
+            from .engine import DEPARTMENTS_PATH, LIBRARY_PATH
+            from .project_link import ensure_project_library_link
+            ensure_project_library_link(target_abs, LIBRARY_PATH, DEPARTMENTS_PATH)
+        except OSError:
+            pass
+
+    payload = {
+        "status": "success" if not failed else ("partial" if installed else "error"),
+        "installed": installed,
+        "failed": failed,
+        "results": results,
+    }
+    if failed:
+        err(payload)
+    out(payload)
+
+
+def cmd_link(args):
+    from .engine import DEPARTMENTS_PATH, LIBRARY_PATH
+    from .project_link import ensure_project_library_link
+    target_abs = os.path.abspath(getattr(args, "target", "."))
+    try:
+        result = ensure_project_library_link(target_abs, LIBRARY_PATH, DEPARTMENTS_PATH)
+    except OSError as e:
+        err({"status": "error", "message": f"Could not link library: {e}"})
     out(result)
-    _cloud_install_note(result)
+
+
+def cmd_dept_list(args):
+    from .departments import list_departments
+    from .engine import DEPARTMENTS_PATH
+    out(list_departments(DEPARTMENTS_PATH))
+
+
+def cmd_dept_fork(args):
+    from .departments import fork_department
+    from .engine import DEPARTMENTS_PATH
+    res = fork_department(
+        dept_name=args.name,
+        target_dir=getattr(args, "target", "."),
+        departments_path=DEPARTMENTS_PATH,
+        force=getattr(args, "force", False),
+    )
+    if res.get("status") == "error":
+        err(res)
+    out(res)
+
+
+def cmd_dept_diff(args):
+    from .departments import diff_department
+    from .engine import DEPARTMENTS_PATH
+    res = diff_department(
+        local_dir=args.path,
+        departments_path=DEPARTMENTS_PATH,
+        dept_name=getattr(args, "name", None),
+    )
+    if res.get("status") == "error":
+        err(res)
+    out(res)
+
+
+def cmd_dept_checkin(args):
+    from .departments import checkin_department
+    from .engine import DEPARTMENTS_PATH
+    res = checkin_department(
+        local_dir=args.path,
+        departments_path=DEPARTMENTS_PATH,
+        dept_name=getattr(args, "name", None),
+        reason=getattr(args, "reason", ""),
+        skip_doctor=getattr(args, "skip_doctor", False),
+    )
+    if res.get("status") == "error":
+        err(res)
+    out(res)
 
 
 def _project_install_dir(token: str, project_root: str) -> str:
@@ -3110,6 +3225,9 @@ def _build_setup_instructions() -> str:
 
 Widget library manager. Widgets are reusable code modules with tests,
 examples, and metadata. Installed widgets live under `cg/<widget_id>/`.
+Browse the local widget library directly on disk at `.cartograph/library/<domain>/`
+using standard filesystem tools (`ls`, `rg`, `read_file`), then install matches
+into `cg/` with `cartograph install <widget_id>`.
 
 widget_id format: `<domain>-<name>-<language>` (e.g. `backend-retry-backoff-python`)
 
@@ -3297,6 +3415,9 @@ def _build_setup_instructions_mcp() -> str:
 
 Widget library manager. Widgets are reusable code modules with tests,
 examples, and metadata. Installed widgets live under `cg/<widget_id>/`.
+Browse the local widget library directly on disk at `.cartograph/library/<domain>/`
+using standard filesystem tools (`ls`, `rg`, `read_file`), then install matches
+into `cg/` with `cartograph install <widget_id>`.
 
 The Cartograph MCP server is connected: use its tools for daily widget work
 (create, validate, checkin, status, registry, config, rules). Tool schemas
@@ -3977,6 +4098,13 @@ def cmd_setup(args):
         return
 
     # --- Write mode (default) ---
+    try:
+        from .engine import DEPARTMENTS_PATH, LIBRARY_PATH
+        from .project_link import ensure_project_library_link
+        link_res = ensure_project_library_link(target_dir, LIBRARY_PATH, DEPARTMENTS_PATH)
+    except OSError:
+        link_res = None
+
     filepath = os.path.join(target_dir, filename)
     parent = os.path.dirname(filepath)
     if parent:
@@ -4031,6 +4159,8 @@ def cmd_setup(args):
     if mcp_mode:
         print(f"  MCP mode: trimmed instructions ({mcp_reason}). Pass --no-mcp for the full reference.")
     print(f"  Appended to {filepath}")
+    if link_res and link_res.get("status") == "ok":
+        print(f"  Linked .cartograph/library -> {link_res['target']}")
     if not getattr(args, "workflow", None):
         print(f"  Tip: add --workflow to include suggested workflow guidelines")
     print()
@@ -4204,31 +4334,48 @@ def _build_cli() -> AgentCLI:
 
     cli.add_commands("Use widgets", [
         {
-            "name": "search",
-            "help": "Search the widget library",
-            "description": (
-                "Search the local library and configured registries.\n"
-                "When local trails are enabled, a prior pool is listed first. "
-                "Those rows are ranked by the same hybrid scorer as local search, "
-                "over the widget id, trail intent, notes, summary, and project. "
-                "Pass --no-trails to skip that read."
-            ),
-            "handler": cmd_search,
+            "name": "link",
+            "help": "Link .cartograph/library and .cartograph/departments in the current project",
+            "handler": cmd_link,
             "args": [
-                {"name": "query", "help": "Search query"},
-                {"name": "--domain", "default": None, "help": "Filter by domain"},
-                {"name": "--language", "default": None, "help": "Filter by language"},
-                {"name": "--top-k", "type": int, "default": 10, "dest": "top_k"},
-                {"name": "--registry", "action": "append", "default": None, "dest": "registries",
-                 "help": "Restrict fan-out to the given registry prefix (e.g. cg, myorg). "
-                         "Repeatable. Without this flag, all configured registries are searched."},
-                {"name": "--owner", "default": None,
-                 "help": "Filter to widgets owned by @handle. Requires --registry "
-                         "(owner is scoped per-registry)."},
-                {"name": "--local-only", "action": "store_true", "default": False, "dest": "local_only",
-                 "help": "Search only the local library; skip all registry calls."},
-                {"name": "--no-trails", "action": "store_true", "default": False, "dest": "no_trails",
-                 "help": "Do not score local trail history for this search."},
+                {"name": "--target", "default": ".", "help": "Project root directory (default: .)"},
+            ],
+        },
+        {
+            "name": "dept list",
+            "help": "List available workstation departments",
+            "handler": cmd_dept_list,
+            "args": [],
+        },
+        {
+            "name": "dept fork",
+            "help": "Copy a department into ./departments/<name>/ for local iteration",
+            "handler": cmd_dept_fork,
+            "args": [
+                {"name": "name", "help": "Department name"},
+                {"name": "--target", "default": ".", "help": "Project root (default: .)"},
+                {"name": "--force", "action": "store_true", "default": False, "help": "Overwrite existing fork"},
+            ],
+        },
+        {
+            "name": "dept diff",
+            "help": "Show unified diff between a local department folder and the canonical department",
+            "handler": cmd_dept_diff,
+            "args": [
+                {"name": "path", "help": "Path to local department directory"},
+                {"name": "--name", "default": None, "help": "Department name (defaults to directory basename)"},
+            ],
+        },
+        {
+            "name": "dept checkin",
+            "help": "Promote a local department folder back into the canonical Departments store",
+            "handler": cmd_dept_checkin,
+            "args": [
+                {"name": "path", "help": "Path to local department directory"},
+                {"name": "--name", "default": None, "help": "Department name (defaults to directory basename)"},
+                {"name": "--reason", "default": "", "help": "Short summary of what changed"},
+                {"name": "--skip-doctor", "action": "store_true", "default": False, "dest": "skip_doctor",
+                 "help": "Skip running doctor.py before checkin"},
             ],
         },
         {
@@ -4335,10 +4482,10 @@ def _build_cli() -> AgentCLI:
         },
         {
             "name": "install",
-            "help": "Install a widget into your project",
+            "help": "Install one or more widgets into your project",
             "handler": cmd_install,
             "args": [
-                {"name": "widget_id"},
+                {"name": "widget_id", "nargs": "+", "help": "One or more widget IDs to install"},
                 {"name": "--target", "default": ".", "help": "Project root (default: .)"},
                 {"name": "--version", "default": None},
             ],
