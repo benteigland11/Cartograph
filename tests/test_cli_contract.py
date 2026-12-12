@@ -71,14 +71,45 @@ def _parse_json_stdout(stdout, stderr):
 # Read-only commands — must emit JSON
 # ---------------------------------------------------------------------------
 
-def test_search_emits_json(cli_env, tmp_path):
+def test_search_command_removed(cli_env, tmp_path):
     rc, stdout, stderr = _run(["search", "http"], cli_env, str(tmp_path))
+    assert rc != 0
+    assert "invalid choice: 'search'" in stderr
+
+
+def test_link_emits_json_and_creates_symlink(cli_env, tmp_path):
+    rc, stdout, stderr = _run(["link", "--target", str(tmp_path)], cli_env, str(tmp_path))
+    assert rc == 0, stderr
     result = _parse_json_stdout(stdout, stderr)
-    assert isinstance(result, dict)
-    # Should surface the http-client fixture widget in the local payload
-    widgets = (result.get("local") or {}).get("widgets") or []
-    ids = [w.get("id") for w in widgets]
-    assert "http-client" in ids, f"search did not find http-client: {ids}"
+    assert result.get("status") == "ok"
+    link_path = tmp_path / ".cartograph" / "library"
+    assert link_path.is_symlink()
+    gitignore = (tmp_path / ".gitignore").read_text(encoding="utf-8")
+    assert ".cartograph/" in gitignore
+
+
+def test_install_multiple_widgets_emits_json(cli_env, tmp_path):
+    rc, stdout, stderr = _run(
+        ["install", "http-client", "nonexistent-widget-xyz", "--target", str(tmp_path)],
+        cli_env,
+        str(tmp_path),
+    )
+    assert rc != 0
+    result = _parse_json_stdout(stdout, stderr)
+    assert result.get("status") == "partial"
+    assert "http-client" in result.get("installed", [])
+    assert "nonexistent-widget-xyz" in result.get("failed", [])
+
+
+def test_install_multiple_widgets_rejects_version_flag(cli_env, tmp_path):
+    rc, stdout, stderr = _run(
+        ["install", "http-client", "other-widget", "--version", "1.0.0", "--target", str(tmp_path)],
+        cli_env,
+        str(tmp_path),
+    )
+    assert rc != 0
+    result = _parse_json_stdout(stdout, stderr)
+    assert result.get("status") == "error"
 
 
 def test_inspect_emits_json(cli_env, tmp_path):

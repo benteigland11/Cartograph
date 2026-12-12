@@ -164,7 +164,6 @@ def create_widget(carto, item_id, language, name=None, domain=None, tags=None,
         "description": f"[TODO] Describe what {name} does",
         "tech_stack": tech_stack,
         "custom_notes": "",
-        "library_notes": _library_notes(normalized_lang, domain),
     }
     with open(os.path.join(target_dir, "widget.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
@@ -179,7 +178,13 @@ def create_widget(carto, item_id, language, name=None, domain=None, tags=None,
         return {"status": "error", "message": f"No scaffold template for language '{normalized_lang}'"}
 
     log.info("Created widget: %s", target_dir)
-    return {"status": "success", "path": target_dir, "item_id": item_id, "language": normalized_lang}
+    return {
+        "status": "success",
+        "path": target_dir,
+        "item_id": item_id,
+        "language": normalized_lang,
+        "library_notes": _library_notes(normalized_lang, domain),
+    }
 
 
 def create_blueprint(carto, name, language, target_dir=None, description=None, tags=None):

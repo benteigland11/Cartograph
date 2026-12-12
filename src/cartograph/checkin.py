@@ -167,21 +167,16 @@ def _os_metadata_patterns() -> tuple:
         return (".DS_Store", "._*", "__MACOSX", "Thumbs.db", "desktop.ini")
 
 
-def _restore_library_notes(manifest_path: str) -> None:
-    """Overwrite library_notes in widget.json with the canonical version.
+def _strip_library_notes(manifest_path: str) -> None:
+    """Remove legacy library_notes from widget.json before checkin.
 
-    Called just before copying to the library so agents cannot drift or
-    remove the library-wide standards even if they edited widget.json.
+    Guidance lives in the instruction layer and `cartograph notes`, not
+    duplicated inside every widget manifest on disk.
     """
     with open(manifest_path, encoding="utf-8") as f:
         data = json.load(f)
-    language = data.get("tech_stack", {}).get("language", "")
-    if isinstance(language, list):
-        language = language[0] if language else ""
-    domain = data.get("meta", {}).get("domain", "")
-    canonical = _canonical_library_notes(language, domain)
-    if canonical:
-        data["library_notes"] = canonical
+    if "library_notes" in data:
+        data.pop("library_notes", None)
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
 
@@ -197,6 +192,7 @@ def _manifest_core(data: dict) -> dict:
     metadata edits (description, tags, dependencies) are detected as real content.
     """
     out = json.loads(json.dumps(data))  # deep copy
+    out.pop("library_notes", None)
     meta = out.get("meta", {})
     meta.pop("version", None)
     return out
@@ -443,7 +439,10 @@ def checkin(carto, path: str, reason: str = "", version_bump: str = "minor",
     if is_update:
         dest_path = widget_record["path"]
     else:
-        dest_path = os.path.join(carto.library_path, item_id)
+        domain = meta.get("domain") or "universal"
+        domain_dir = os.path.join(carto.library_path, domain)
+        os.makedirs(domain_dir, exist_ok=True)
+        dest_path = os.path.join(domain_dir, item_id)
         if os.path.exists(dest_path):
             return {"status": "error",
                     "message": f"Directory already exists but widget is not in index: {dest_path}"}
@@ -494,19 +493,19 @@ def checkin(carto, path: str, reason: str = "", version_bump: str = "minor",
                     else:
                         shutil.copy2(src, dst)
 
-                # 2. canonical library_notes into the staged manifest, then read
-                #    it back so the source manifest written later matches exactly.
+                # 2. strip legacy library_notes from the staged manifest, then
+                #    read it back so the source manifest written later matches.
                 staged_manifest = os.path.join(staged, "widget.json")
                 with open(staged_manifest, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2)
                 try:
-                    _restore_library_notes(staged_manifest)
+                    _strip_library_notes(staged_manifest)
                 except Exception as e:
                     # Abort cleanly: the exception unwinds staged_dir (which
                     # discards the half-built dir, leaving the library intact)
                     # and is turned into an error result below.
                     raise _CheckinAbort(
-                        f"Could not restore canonical library_notes: {e}") from e
+                        f"Could not sanitize widget.json manifest: {e}") from e
                 with open(staged_manifest, encoding="utf-8") as f:
                     data = json.load(f)
 
