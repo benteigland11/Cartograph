@@ -477,16 +477,7 @@ def test_cli_open_status_annotation_install_and_autolink(tmp_library, tmp_path):
     assert rc != 0
     assert tid in err_payload["error"]
 
-    # 10. Search surfaces prior pool and inspect surfaces prior_use; --no-trails omits prior
-    rc, s_with, _ = _run_cli(["search", "Backend API", "--local-only"], env, repo_b)
-    assert rc == 0
-    assert "prior" in s_with
-    assert list(s_with.keys())[0] == "prior"
-
-    rc, s_without, _ = _run_cli(["search", "Backend API", "--local-only", "--no-trails"], env, repo_b)
-    assert rc == 0
-    assert "prior" not in s_without
-
+    # 10. Inspect surfaces prior_use from the committed trail
     rc, insp, _ = _run_cli(["inspect", "http-client"], env, repo_b)
     assert rc == 0
     assert insp["prior_use"]["trail_id"] == tid

@@ -602,8 +602,8 @@ def test_checkin_registers_new_widget(carto_tmp, installed_widget):
     assert result["id"] == new_id
     # Initial release: no bump from baseline (no baseline).
     assert result["version"] == "1.0.0"
-    # Library now has the widget.
-    assert os.path.isdir(os.path.join(carto_tmp.library_path, new_id))
+    # Library now has the widget under its domain subdir.
+    assert os.path.isdir(os.path.join(carto_tmp.library_path, "backend", new_id))
     assert any(w["id"] == new_id for w in carto_tmp.widgets)
 
 
@@ -615,8 +615,8 @@ def test_checkin_new_widget_initial_changelog(carto_tmp, installed_widget):
 
     result = carto_tmp.checkin(installed_widget, reason="")
     assert result["status"] == "success", result
-    changelog_path = os.path.join(carto_tmp.library_path, new_id, "changelog.json")
-    with open(changelog_path) as f:
+    changelog_path = os.path.join(carto_tmp.library_path, "backend", new_id, "changelog.json")
+    with open(changelog_path, encoding="utf-8") as f:
         log_entries = json.load(f)
     assert log_entries[0]["reason"] == "Initial release"
     assert log_entries[0]["version"] == "1.0.0"
@@ -629,7 +629,7 @@ def test_checkin_new_widget_no_history_archive(carto_tmp, installed_widget):
 
     result = carto_tmp.checkin(installed_widget, reason="initial")
     assert result["status"] == "success", result
-    history_dir = os.path.join(carto_tmp.library_path, new_id, "history")
+    history_dir = os.path.join(carto_tmp.library_path, "backend", new_id, "history")
     assert not os.path.isdir(history_dir), "Fresh checkin should not archive history"
 
 
@@ -639,9 +639,9 @@ def test_checkin_new_widget_directory_collision_errors(carto_tmp, installed_widg
     overwrite. Guards against a partial-writeback footgun."""
     new_id = "backend-collision-test-python"
     # Plant an unrelated dir at the would-be library path.
-    stale_dir = os.path.join(carto_tmp.library_path, new_id)
+    stale_dir = os.path.join(carto_tmp.library_path, "backend", new_id)
     os.makedirs(stale_dir)
-    with open(os.path.join(stale_dir, "stale.txt"), "w") as f:
+    with open(os.path.join(stale_dir, "stale.txt"), "w", encoding="utf-8") as f:
         f.write("not a widget")
 
     _retarget_install_as_new_widget(installed_widget, new_id)
@@ -660,7 +660,7 @@ def test_checkin_new_widget_writes_stamp(carto_tmp, installed_widget):
 
     result = carto_tmp.checkin(installed_widget, reason="initial")
     assert result["status"] == "success", result
-    stamp = os.path.join(carto_tmp.library_path, new_id, ".validation_stamp.json")
+    stamp = os.path.join(carto_tmp.library_path, "backend", new_id, ".validation_stamp.json")
     assert os.path.isfile(stamp), "Library copy missing validation stamp after fresh checkin"
 
 
